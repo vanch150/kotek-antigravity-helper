@@ -115,7 +115,7 @@ public static class KotekAgyPeScanner
         }
     }
 
-    public static ScanResult InspectOrPatch(string filePath, string backupPath, string findHex, string replaceHex, string expectedArch, bool dryRun)
+    public static ScanResult InspectOrPatch(string filePath, string backupPath, string findHex, string replaceHex, string expectedArch, bool dryRun, bool createBackup)
     {
         ScanResult res = new ScanResult();
         res.Offset = -1;
@@ -197,7 +197,7 @@ public static class KotekAgyPeScanner
                 return res;
             }
 
-            if (!File.Exists(backupPath))
+            if (createBackup)
             {
                 File.Copy(filePath, backupPath, true);
                 if (Sha256(filePath) != Sha256(backupPath))
@@ -229,7 +229,7 @@ public static class KotekAgyPeScanner
             }
             catch (Exception ex)
             {
-                try { File.Copy(backupPath, filePath, true); } catch { }
+                if (File.Exists(backupPath)) { try { File.Copy(backupPath, filePath, true); } catch { } }
                 res.Status = "error";
                 res.Error = ex.Message;
                 return res;
@@ -265,15 +265,37 @@ function Sync-RemoteSignatures([string]$Url, [string]$LocalPath) {
     }
 }
 
+$script:CustomTargetPath = ''
+
+function Test-IsAntigravityProcess($Proc) {
+    if ($null -eq $Proc) { return $false }
+    $pn = [string]$Proc.ProcessName
+    if ($pn -like 'Antigravity*' -or $pn -ieq 'agy') { return $true }
+    if ($pn -like 'language_server*') {
+        $exePath = ''
+        try { $exePath = [string]$Proc.MainModule.FileName } catch {}
+        if (-not $exePath) {
+            $errBefore = $Error.Count
+            try {
+                $cim = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId = " + [int]$Proc.Id) -ErrorAction SilentlyContinue
+                if ($null -ne $cim -and $cim.ExecutablePath) { $exePath = [string]$cim.ExecutablePath }
+            } catch {} finally {
+                while ($Error.Count -gt $errBefore) { $Error.RemoveAt(0) }
+            }
+        }
+        if ($exePath) {
+            if ($exePath -match '(?i)(Antigravity|[\\/]\.gemini[\\/])') { return $true }
+            if ($script:CustomTargetPath -and ([string]::Equals($exePath, $script:CustomTargetPath, [System.StringComparison]::OrdinalIgnoreCase))) { return $true }
+        }
+    }
+    return $false
+}
+
 function Test-AntigravityProcessesRunning {
-    $patterns = @('Antigravity*', 'agy', 'language_server*')
     $found = New-Object System.Collections.Generic.List[string]
     foreach ($p in (Get-Process -ErrorAction SilentlyContinue)) {
-        foreach ($pat in $patterns) {
-            if ($p.ProcessName -like $pat) {
-                $found.Add("$($p.ProcessName) (PID $($p.Id))")
-                break
-            }
+        if (Test-IsAntigravityProcess $p) {
+            $found.Add("$($p.ProcessName) (PID $($p.Id))")
         }
     }
     return $found.ToArray()
@@ -295,13 +317,14 @@ function Stop-AntigravityProcesses {
             Start-Sleep -Milliseconds 200
         }
     }
-    $patterns = @('Antigravity*', 'agy', 'language_server*')
+    $tkExe = "$env:SystemRoot\System32\taskkill.exe"
+    $hasTk = Test-Path -LiteralPath $tkExe -PathType Leaf
     foreach ($p in (Get-Process -ErrorAction SilentlyContinue)) {
-        foreach ($pat in $patterns) {
-            if ($p.ProcessName -like $pat) {
-                try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
-                break
+        if (Test-IsAntigravityProcess $p) {
+            if ($hasTk) {
+                try { & $tkExe /PID ([int]$p.Id) /T /F >$null 2>&1 } catch {}
             }
+            try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
         }
     }
     Start-Sleep -Milliseconds 250
@@ -395,7 +418,15 @@ function Find-AntigravityTargets([string]$FilterTarget = 'all', [string]$Overrid
     }
 
     if (-not [string]::IsNullOrWhiteSpace($OverridePath)) {
-        $k = if ($FilterTarget -eq 'all') { 'cli' } else { $FilterTarget }
+        try { $script:CustomTargetPath = [System.IO.Path]::GetFullPath($OverridePath) } catch { $script:CustomTargetPath = $OverridePath }
+        $k = $FilterTarget
+        if ($k -eq 'all') {
+            $leaf = [System.IO.Path]::GetFileName($OverridePath)
+            if ($leaf -like '*.js') { $k = 'ide' }
+            elseif ($leaf -like 'language_server*') { $k = 'manager' }
+            elseif ($OverridePath -match '(?i)[\\/]\.gemini[\\/]') { $k = 'extension' }
+            else { $k = 'cli' }
+        }
         Add-Target $k $OverridePath
         return $results.ToArray()
     }
@@ -421,11 +452,30 @@ function Find-AntigravityTargets([string]$FilterTarget = 'all', [string]$Overrid
     }
 
     if ($FilterTarget -in @('all', 'manager')) {
+        $mgrRelDirs = @(
+            'resources\bin',
+            'resources\app\extensions\antigravity\bin'
+        )
         foreach ($r in $roots) {
-            Add-Target 'manager' (Join-Path $r 'resources\bin\language_server.exe')
+            foreach ($relD in $mgrRelDirs) {
+                $d1 = Join-Path $r $relD
+                if (Test-Path -LiteralPath $d1 -PathType Container) {
+                    foreach ($fLs in (Get-ChildItem -LiteralPath $d1 -Filter 'language_server*.exe' -File -ErrorAction SilentlyContinue)) {
+                        Add-Target 'manager' $fLs.FullName
+                    }
+                }
+            }
             foreach ($sub in (Get-ChildItem -LiteralPath $r -Directory -Filter '*Antigravity*' -ErrorAction SilentlyContinue)) {
-                Add-Target 'manager' (Join-Path $sub.FullName 'resources\bin\language_server.exe')
-                Add-Target 'manager' (Join-Path $sub.FullName 'current\resources\bin\language_server.exe')
+                foreach ($relD in $mgrRelDirs) {
+                    foreach ($baseSub in @($sub.FullName, (Join-Path $sub.FullName 'current'))) {
+                        $dSub = Join-Path $baseSub $relD
+                        if (Test-Path -LiteralPath $dSub -PathType Container) {
+                            foreach ($fLs in (Get-ChildItem -LiteralPath $dSub -Filter 'language_server*.exe' -File -ErrorAction SilentlyContinue)) {
+                                Add-Target 'manager' $fLs.FullName
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -458,29 +508,35 @@ function Clear-IdeJsCache {
     }
 }
 
-function Invoke-JsRegexPatch([string]$FilePath, [string]$BackupPath, $Rule, [bool]$DryRun) {
-    $txt = [System.IO.File]::ReadAllText($FilePath, [System.Text.Encoding]::UTF8)
-    $origMatches = [regex]::Matches($txt, $Rule.find)
-    $doneMatches = [regex]::Matches($txt, [regex]::Escape($Rule.done_literal))
-
-    if ($origMatches.Count -gt 1 -or $doneMatches.Count -gt 1 -or ($origMatches.Count -gt 0 -and $doneMatches.Count -gt 0)) {
-        return 'ambiguous'
-    }
-    if ($origMatches.Count -eq 0 -and $doneMatches.Count -eq 1) { return 'already_patched' }
-    if ($origMatches.Count -eq 0) { return 'no_match' }
-    if ($DryRun) { return 'ready' }
-
-    if (-not (Test-Path -LiteralPath $BackupPath -PathType Leaf)) {
-        Copy-Item -LiteralPath $FilePath -Destination $BackupPath -Force
-    }
-    $newTxt = [regex]::Replace($txt, $Rule.find, $Rule.replace, 1)
+function Invoke-JsRegexPatch([string]$FilePath, [string]$BackupPath, $Rule, [bool]$DryRun, [bool]$CreateBackup = $true) {
     try {
-        [System.IO.File]::WriteAllText($FilePath, $newTxt, (New-Object System.Text.UTF8Encoding($false)))
-        Clear-IdeJsCache
-        return 'patched'
+        $txt = [System.IO.File]::ReadAllText($FilePath, [System.Text.Encoding]::UTF8)
+        $origMatches = [regex]::Matches($txt, $Rule.find)
+        $doneMatches = [regex]::Matches($txt, [regex]::Escape($Rule.done_literal))
+
+        if ($origMatches.Count -gt 1 -or $doneMatches.Count -gt 1 -or ($origMatches.Count -gt 0 -and $doneMatches.Count -gt 0)) {
+            return 'ambiguous'
+        }
+        if ($origMatches.Count -eq 0 -and $doneMatches.Count -eq 1) { return 'already_patched' }
+        if ($origMatches.Count -eq 0) { return 'no_match' }
+        if ($DryRun) { return 'ready' }
+
+        if ($CreateBackup) {
+            Copy-Item -LiteralPath $FilePath -Destination $BackupPath -Force -ErrorAction Stop
+        }
+        $newTxt = [regex]::Replace($txt, $Rule.find, $Rule.replace, 1)
+        try {
+            [System.IO.File]::WriteAllText($FilePath, $newTxt, (New-Object System.Text.UTF8Encoding($false)))
+            Clear-IdeJsCache
+            return 'patched'
+        } catch {
+            if (Test-Path -LiteralPath $BackupPath -PathType Leaf) {
+                Copy-Item -LiteralPath $BackupPath -Destination $FilePath -Force -ErrorAction SilentlyContinue
+            }
+            return ('error: ' + $_.Exception.Message)
+        }
     } catch {
-        Copy-Item -LiteralPath $BackupPath -Destination $FilePath -Force -ErrorAction SilentlyContinue
-        throw
+        return ('error: ' + $_.Exception.Message)
     }
 }
 
@@ -520,9 +576,36 @@ function Invoke-HelperAction([string]$Act, [string]$Tgt, [string]$Override) {
     }
 
     if ($Act -eq 'restore') {
+        $restoreRules = @()
+        try { $restoreRules = @(Load-SignatureRules $SignaturesPath) } catch {}
         $restored = 0
+        $skippedStale = 0
         foreach ($t in $targets) {
             if (-not $t.HasBak) { continue }
+            $tRules = @($restoreRules | Where-Object { $_.target -eq $t.Kind })
+            if ($tRules.Count -gt 0) {
+                $isPatchedNow = $false
+                $isReadyNow   = $false
+                foreach ($rr in $tRules) {
+                    $chkSt = if ($rr.type -eq 'js_regex') {
+                        Invoke-JsRegexPatch $t.Path $t.Backup $rr $true $false
+                    } else {
+                        ([KotekAgyPeScanner]::InspectOrPatch($t.Path, $t.Backup, $rr.find, $rr.replace, $rr.arch, $true, $false)).Status
+                    }
+                    if ($chkSt -eq 'already_patched') { $isPatchedNow = $true }
+                    elseif ($chkSt -eq 'ready') { $isReadyNow = $true }
+                }
+                if (-not $isPatchedNow) {
+                    $skippedStale++
+                    if ($isReadyNow) {
+                        Remove-Item -LiteralPath $t.Backup -Force -ErrorAction SilentlyContinue
+                        Write-Info "[$($t.Kind)] Файл уже оригинальный (обновлён), устаревший .agybak удалён: $($t.Path)"
+                    } else {
+                        Write-Warn "[$($t.Kind)] Пропущен откат устаревшего .agybak (файл не пропатчен / обновлён до нового билда): $($t.Path)"
+                    }
+                    continue
+                }
+            }
             $bakHash = [KotekAgyPeScanner]::Sha256($t.Backup)
             Copy-Item -LiteralPath $t.Backup -Destination $t.Path -Force
             if ([KotekAgyPeScanner]::Sha256($t.Path) -eq $bakHash) {
@@ -534,7 +617,7 @@ function Invoke-HelperAction([string]$Act, [string]$Tgt, [string]$Override) {
                 Write-Err "Хэш не совпал после восстановления: $($t.Path)"
             }
         }
-        if ($restored -eq 0) { Write-Info "Бэкапы *.agybak не найдены — все файлы оригинальные." }
+        if ($restored -eq 0 -and $skippedStale -eq 0) { Write-Info "Бэкапы *.agybak не найдены — все файлы оригинальные." }
         return
     }
 
@@ -551,16 +634,34 @@ function Invoke-HelperAction([string]$Act, [string]$Tgt, [string]$Override) {
             Write-Info "[$($t.Kind)] $($t.Path) — нет правил в signatures.json"
             continue
         }
+        $needBackupNow = $false
+        if (-not $dry) {
+            $anyAlreadyPatched = $false
+            foreach ($rPre in $kindRules) {
+                $preSt = if ($rPre.type -eq 'js_regex') {
+                    Invoke-JsRegexPatch $t.Path $t.Backup $rPre $true $false
+                } else {
+                    ([KotekAgyPeScanner]::InspectOrPatch($t.Path, $t.Backup, $rPre.find, $rPre.replace, $rPre.arch, $true, $false)).Status
+                }
+                if ($preSt -eq 'already_patched') { $anyAlreadyPatched = $true; break }
+            }
+            $needBackupNow = (-not (Test-Path -LiteralPath $t.Backup -PathType Leaf)) -or (-not $anyAlreadyPatched)
+        }
         foreach ($r in $kindRules) {
             if ($r.type -eq 'js_regex') {
-                $st = Invoke-JsRegexPatch $t.Path $t.Backup $r $dry
+                $st = Invoke-JsRegexPatch $t.Path $t.Backup $r $dry $needBackupNow
                 $offStr = ''
+                if ($st -like 'error:*') {
+                    Write-Err "[$($t.Kind)] $($t.Path) — $($st.Substring(7))"
+                    continue
+                }
             } else {
-                $res = [KotekAgyPeScanner]::InspectOrPatch($t.Path, $t.Backup, $r.find, $r.replace, $r.arch, $dry)
+                $res = [KotekAgyPeScanner]::InspectOrPatch($t.Path, $t.Backup, $r.find, $r.replace, $r.arch, $dry, $needBackupNow)
                 $st = $res.Status
                 $offStr = if ($res.Offset -ge 0) { (' @ 0x{0:X}' -f $res.Offset) } else { '' }
                 if ($st -eq 'error') { Write-Err "[$($t.Kind)] $($t.Path) — $($res.Error)"; continue }
             }
+            if ($st -eq 'patched') { $needBackupNow = $false }
             switch ($st) {
                 'ready'           { Write-Info "[$($t.Kind)] $($t.Path) — готов к патчу ($($r.id)$offStr)" }
                 'patched'         { Write-Ok   "[$($t.Kind)] $($t.Path) — пропатчен ($($r.id)$offStr), бэкап .agybak создан" }
@@ -575,7 +676,7 @@ function Invoke-HelperAction([string]$Act, [string]$Tgt, [string]$Override) {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    if ($Action -ne 'close') {
+    if ($Action -notin @('close', 'restore')) {
         Sync-RemoteSignatures $SignaturesUrl $SignaturesPath
     }
 

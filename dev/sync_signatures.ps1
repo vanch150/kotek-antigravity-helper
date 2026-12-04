@@ -11,9 +11,12 @@ $Root = Split-Path -Parent $PSScriptRoot
 $SigPath = Join-Path $Root 'signatures.json'
 
 function Convert-PyRbToHex([string]$RawExpr) {
-    $litMatches = [regex]::Matches($RawExpr, 'r?b"([^"]*)"')
+    $litMatches = [regex]::Matches($RawExpr, 'r?b(?:"([^"]*)"|''([^'']*)'')')
     $sb = New-Object System.Text.StringBuilder
-    foreach ($m in $litMatches) { [void]$sb.Append($m.Groups[1].Value) }
+    foreach ($m in $litMatches) {
+        $v = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+        [void]$sb.Append($v)
+    }
     $s = $sb.ToString()
     $toks = New-Object System.Collections.Generic.List[string]
     $i = 0
@@ -31,10 +34,10 @@ function Convert-PyRbToHex([string]$RawExpr) {
     return ($toks -join ' ')
 }
 
-function Extract-GateX64([string]$Source, [string]$GateName) {
+function Try-ExtractGateX64([string]$Source, [string]$GateName) {
     $marker = "$GateName = Gate("
     $start = $Source.IndexOf($marker)
-    if ($start -lt 0) { throw "Не найден $GateName в manager.py" }
+    if ($start -lt 0) { return $null }
     $openIdx = $Source.IndexOf('(', $start)
     $depth = 0
     $endIdx = -1
@@ -67,6 +70,30 @@ function Extract-GateX64([string]$Source, [string]$GateName) {
     }
 }
 
+function Extract-GateX64([string]$Source, [string]$GateName) {
+    $res = Try-ExtractGateX64 $Source $GateName
+    if ($null -eq $res) { throw "Не найден $GateName в manager.py" }
+    return $res
+}
+
+function Merge-HexPatterns([string]$HexA, [string]$HexB) {
+    if ([string]::IsNullOrWhiteSpace($HexB)) { return $HexA }
+    if ([string]::IsNullOrWhiteSpace($HexA)) { return $HexB }
+    $a = @($HexA.Trim() -split '\s+')
+    $b = @($HexB.Trim() -split '\s+')
+    if ($a.Count -ne $b.Count) { return $HexB }
+    $out = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i -lt $a.Count; $i++) {
+        if ($a[$i] -eq $b[$i]) { $out.Add($a[$i]) } else { $out.Add('??') }
+    }
+    return ($out -join ' ')
+}
+
+function Normalize-AuthValidatorStackDisp([string]$Hex) {
+    # Manager 2.38.0+ / agy 1.5.22+ shifted mov rdx,[rsp+0x70] -> [rsp+0x78]; wildcard disp8 so both layouts match
+    return [regex]::Replace($Hex, '(?i)\b48 8B 54 24 (?:70|78) 48 89 50 60\b', '48 8B 54 24 ?? 48 89 50 60')
+}
+
 if (-not [string]::IsNullOrWhiteSpace($LocalManagerPy) -and (Test-Path -LiteralPath $LocalManagerPy)) {
     Write-Host "[*] Читаю локальный файл: $LocalManagerPy" -ForegroundColor Cyan
     $src = [System.IO.File]::ReadAllText($LocalManagerPy, [System.Text.Encoding]::UTF8)
@@ -79,8 +106,21 @@ if (-not [string]::IsNullOrWhiteSpace($LocalManagerPy) -and (Test-Path -LiteralP
     $src = $wc.DownloadString($UpstreamUrl)
 }
 
-$cli = Extract-GateX64 $src 'CLI_GATE_X64'
-$mgr = Extract-GateX64 $src 'MANAGER_GATE_X64'
+$cli   = Extract-GateX64 $src 'CLI_GATE_X64'
+$mgr70 = Extract-GateX64 $src 'MANAGER_GATE_X64'
+$mgr78 = Try-ExtractGateX64 $src 'MANAGER_GATE_X64_78'
+$ext   = Try-ExtractGateX64 $src 'EXTENSION_GATE_X64'
+
+$mgrFind = Normalize-AuthValidatorStackDisp (Merge-HexPatterns $mgr70.Find $(if ($mgr78) { $mgr78.Find } else { '' }))
+$mgrRep  = Normalize-AuthValidatorStackDisp (Merge-HexPatterns $mgr70.Replace $(if ($mgr78) { $mgr78.Replace } else { '' }))
+
+if ($null -ne $ext) {
+    $extFind = Normalize-AuthValidatorStackDisp (Merge-HexPatterns $mgr70.Find $ext.Find)
+    $extRep  = Normalize-AuthValidatorStackDisp (Merge-HexPatterns $mgr70.Replace $ext.Replace)
+} else {
+    $extFind = $mgrFind
+    $extRep  = $mgrRep
+}
 
 $ideReMatch   = [regex]::Match($src, 'IDE_RE\s*=\s*re\.compile\(rb"([^"]+)"\)')
 $ideDoneMatch = [regex]::Match($src, 'IDE_DONE\s*=\s*b"([^"]+)"')
@@ -109,9 +149,9 @@ $newObj = [ordered]@{
             type    = 'pe_hex'
             arch    = 'x64'
             enabled = $true
-            desc    = 'Manager language_server hasValidAuth=true (x64)'
-            find    = $mgr.Find
-            replace = $mgr.Replace
+            desc    = 'Manager language_server hasValidAuth=true (x64, rsp+0x70/0x78)'
+            find    = $mgrFind
+            replace = $mgrRep
         },
         [ordered]@{
             id      = 'extension-hub-x64'
@@ -119,9 +159,9 @@ $newObj = [ordered]@{
             type    = 'pe_hex'
             arch    = 'x64'
             enabled = $true
-            desc    = 'Extension agy --hub hasValidAuth=true (x64)'
-            find    = $mgr.Find
-            replace = $mgr.Replace
+            desc    = 'Extension agy --hub hasValidAuth=true (x64, rsp+0x70/0x78)'
+            find    = $extFind
+            replace = $extRep
         },
         [ordered]@{
             id           = 'ide-eligibility-js'
