@@ -253,7 +253,7 @@ function Sync-RemoteSignatures([string]$Url, [string]$LocalPath) {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $wc = New-Object System.Net.WebClient
         $wc.Encoding = [System.Text.Encoding]::UTF8
-        $wc.Headers.Add('User-Agent', 'KotekAntigravityHelper/0.2')
+        $wc.Headers.Add('User-Agent', 'KotekAntigravityHelper/0.3.1')
         $raw = $wc.DownloadString($Url)
         $parsed = $raw | ConvertFrom-Json
         if ($null -ne $parsed -and $null -ne $parsed.rules -and @($parsed.rules).Count -gt 0) {
@@ -634,43 +634,85 @@ function Invoke-HelperAction([string]$Act, [string]$Tgt, [string]$Override) {
             Write-Info "[$($t.Kind)] $($t.Path) — нет правил в signatures.json"
             continue
         }
-        $needBackupNow = $false
-        if (-not $dry) {
-            $anyAlreadyPatched = $false
-            foreach ($rPre in $kindRules) {
-                $preSt = if ($rPre.type -eq 'js_regex') {
-                    Invoke-JsRegexPatch $t.Path $t.Backup $rPre $true $false
-                } else {
-                    ([KotekAgyPeScanner]::InspectOrPatch($t.Path, $t.Backup, $rPre.find, $rPre.replace, $rPre.arch, $true, $false)).Status
-                }
-                if ($preSt -eq 'already_patched') { $anyAlreadyPatched = $true; break }
-            }
-            $needBackupNow = (-not (Test-Path -LiteralPath $t.Backup -PathType Leaf)) -or (-not $anyAlreadyPatched)
-        }
+
+        $patchedRule = $null; $patchedOff = ''
+        $readyRule   = $null; $readyOff   = ''
+        $ambigRule   = $null
+        $archRule    = $null
+        $errMsg      = ''
+
         foreach ($r in $kindRules) {
+            $st = ''
+            $offStr = ''
             if ($r.type -eq 'js_regex') {
-                $st = Invoke-JsRegexPatch $t.Path $t.Backup $r $dry $needBackupNow
-                $offStr = ''
+                $st = Invoke-JsRegexPatch $t.Path $t.Backup $r $true $false
                 if ($st -like 'error:*') {
-                    Write-Err "[$($t.Kind)] $($t.Path) — $($st.Substring(7))"
+                    if (-not $errMsg) { $errMsg = $st.Substring(7) }
                     continue
                 }
             } else {
-                $res = [KotekAgyPeScanner]::InspectOrPatch($t.Path, $t.Backup, $r.find, $r.replace, $r.arch, $dry, $needBackupNow)
+                $res = [KotekAgyPeScanner]::InspectOrPatch($t.Path, $t.Backup, $r.find, $r.replace, $r.arch, $true, $false)
                 $st = $res.Status
                 $offStr = if ($res.Offset -ge 0) { (' @ 0x{0:X}' -f $res.Offset) } else { '' }
-                if ($st -eq 'error') { Write-Err "[$($t.Kind)] $($t.Path) — $($res.Error)"; continue }
+                if ($st -eq 'error') {
+                    if (-not $errMsg) { $errMsg = $res.Error }
+                    continue
+                }
             }
-            if ($st -eq 'patched') { $needBackupNow = $false }
-            switch ($st) {
-                'ready'           { Write-Info "[$($t.Kind)] $($t.Path) — готов к патчу ($($r.id)$offStr)" }
-                'patched'         { Write-Ok   "[$($t.Kind)] $($t.Path) — пропатчен ($($r.id)$offStr), бэкап .agybak создан" }
-                'already_patched' { Write-Ok   "[$($t.Kind)] $($t.Path) — уже пропатчен ($($r.id)$offStr)" }
-                'ambiguous'       { Write-Warn "[$($t.Kind)] $($t.Path) — неоднозначная сигнатура ($($r.id)), пропущено" }
-                'arch_mismatch'   { Write-Warn "[$($t.Kind)] $($t.Path) — другая архитектура (нужна $($r.arch))" }
-                'no_match'        { Write-Warn "[$($t.Kind)] $($t.Path) — сигнатура $($r.id) не найдена (вероятно, вышел новый билд Antigravity)" }
-                default           { Write-Warn "[$($t.Kind)] $($t.Path) — статус: $st" }
+
+            if ($st -eq 'already_patched') {
+                $patchedRule = $r; $patchedOff = $offStr
+                break
+            } elseif ($st -eq 'ready' -and $null -eq $readyRule) {
+                $readyRule = $r; $readyOff = $offStr
+            } elseif ($st -eq 'ambiguous' -and $null -eq $ambigRule) {
+                $ambigRule = $r
+            } elseif ($st -eq 'arch_mismatch' -and $null -eq $archRule) {
+                $archRule = $r
             }
+        }
+
+        if ($null -ne $patchedRule) {
+            Write-Ok "[$($t.Kind)] $($t.Path) — уже пропатчен ($($patchedRule.id)$patchedOff)"
+            continue
+        }
+
+        if ($null -ne $readyRule) {
+            if ($dry) {
+                Write-Info "[$($t.Kind)] $($t.Path) — готов к патчу ($($readyRule.id)$readyOff)"
+                continue
+            }
+            if ($readyRule.type -eq 'js_regex') {
+                $pst = Invoke-JsRegexPatch $t.Path $t.Backup $readyRule $false $true
+                if ($pst -like 'error:*') {
+                    Write-Err "[$($t.Kind)] $($t.Path) — $($pst.Substring(7))"
+                } elseif ($pst -eq 'patched') {
+                    Write-Ok "[$($t.Kind)] $($t.Path) — пропатчен ($($readyRule.id)), бэкап .agybak создан"
+                } else {
+                    Write-Warn "[$($t.Kind)] $($t.Path) — статус: $pst"
+                }
+            } else {
+                $pres = [KotekAgyPeScanner]::InspectOrPatch($t.Path, $t.Backup, $readyRule.find, $readyRule.replace, $readyRule.arch, $false, $true)
+                $pOff = if ($pres.Offset -ge 0) { (' @ 0x{0:X}' -f $pres.Offset) } else { '' }
+                if ($pres.Status -eq 'error') {
+                    Write-Err "[$($t.Kind)] $($t.Path) — $($pres.Error)"
+                } elseif ($pres.Status -eq 'patched') {
+                    Write-Ok "[$($t.Kind)] $($t.Path) — пропатчен ($($readyRule.id)$pOff), бэкап .agybak создан"
+                } else {
+                    Write-Warn "[$($t.Kind)] $($t.Path) — статус: $($pres.Status)"
+                }
+            }
+            continue
+        }
+
+        if ($errMsg) {
+            Write-Err "[$($t.Kind)] $($t.Path) — $errMsg"
+        } elseif ($null -ne $ambigRule) {
+            Write-Warn "[$($t.Kind)] $($t.Path) — неоднозначная сигнатура ($($ambigRule.id)), пропущено"
+        } elseif ($null -ne $archRule) {
+            Write-Warn "[$($t.Kind)] $($t.Path) — другая архитектура (нужна $($archRule.arch))"
+        } else {
+            Write-Warn "[$($t.Kind)] $($t.Path) — сигнатура не найдена (вероятно, вышел новый билд Antigravity)"
         }
     }
 }
@@ -683,7 +725,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     if ($Action -eq 'menu') {
         while ($true) {
             Write-Host ""
-            Write-Host "=== Kotek Antigravity Helper (v0.2.0) ===" -ForegroundColor Cyan
+            Write-Host "=== Kotek Antigravity Helper (v0.3.1) ===" -ForegroundColor Cyan
             Write-Host "1. Проверить статус установленных клиентов Antigravity"
             Write-Host "2. Применить патч (с бэкапом *.agybak)"
             Write-Host "3. Откатить всё из *.agybak"

@@ -106,17 +106,37 @@ if (-not [string]::IsNullOrWhiteSpace($LocalManagerPy) -and (Test-Path -LiteralP
     $src = $wc.DownloadString($UpstreamUrl)
 }
 
-$cli   = Extract-GateX64 $src 'CLI_GATE_X64'
-$mgr70 = Extract-GateX64 $src 'MANAGER_GATE_X64'
-$mgr78 = Try-ExtractGateX64 $src 'MANAGER_GATE_X64_78'
-$ext   = Try-ExtractGateX64 $src 'EXTENSION_GATE_X64'
+$cli    = Extract-GateX64 $src 'CLI_GATE_X64'
+$mgr    = Extract-GateX64 $src 'MANAGER_GATE_X64'
+$mgr240 = Try-ExtractGateX64 $src 'MANAGER_GATE_X64_240'
+$mgr78  = Try-ExtractGateX64 $src 'MANAGER_GATE_X64_78'
+$ext    = Try-ExtractGateX64 $src 'EXTENSION_GATE_X64'
 
-$mgrFind = Normalize-AuthValidatorStackDisp (Merge-HexPatterns $mgr70.Find $(if ($mgr78) { $mgr78.Find } else { '' }))
-$mgrRep  = Normalize-AuthValidatorStackDisp (Merge-HexPatterns $mgr70.Replace $(if ($mgr78) { $mgr78.Replace } else { '' }))
+$disp32Find = '80 78 08 00 74 ?? 48 8B 94 24 90 00 00 00 48 89 50 60'
+$disp32Rep  = 'C6 40 08 01 90 90 48 8B 94 24 90 00 00 00 48 89 50 60'
+$disp8Find  = '80 78 08 00 74 ?? 48 8B 54 24 ?? 48 89 50 60'
+$disp8Rep   = 'C6 40 08 01 90 90 48 8B 54 24 ?? 48 89 50 60'
+
+if ($null -ne $mgr240) {
+    $mgr240Find = $mgr240.Find
+    $mgr240Rep  = $mgr240.Replace
+    $mgrFind    = Normalize-AuthValidatorStackDisp (Merge-HexPatterns $mgr.Find $(if ($mgr78) { $mgr78.Find } else { '' }))
+    $mgrRep     = Normalize-AuthValidatorStackDisp (Merge-HexPatterns $mgr.Replace $(if ($mgr78) { $mgr78.Replace } else { '' }))
+} elseif ($mgr.Find -match '(?i)\b48 8B 94 24\b') {
+    $mgr240Find = $mgr.Find
+    $mgr240Rep  = $mgr.Replace
+    $mgrFind    = $disp8Find
+    $mgrRep     = $disp8Rep
+} else {
+    $mgr240Find = $disp32Find
+    $mgr240Rep  = $disp32Rep
+    $mgrFind    = Normalize-AuthValidatorStackDisp (Merge-HexPatterns $mgr.Find $(if ($mgr78) { $mgr78.Find } else { '' }))
+    $mgrRep     = Normalize-AuthValidatorStackDisp (Merge-HexPatterns $mgr.Replace $(if ($mgr78) { $mgr78.Replace } else { '' }))
+}
 
 if ($null -ne $ext) {
-    $extFind = Normalize-AuthValidatorStackDisp (Merge-HexPatterns $mgr70.Find $ext.Find)
-    $extRep  = Normalize-AuthValidatorStackDisp (Merge-HexPatterns $mgr70.Replace $ext.Replace)
+    $extFind = Normalize-AuthValidatorStackDisp $ext.Find
+    $extRep  = Normalize-AuthValidatorStackDisp $ext.Replace
 } else {
     $extFind = $mgrFind
     $extRep  = $mgrRep
@@ -128,53 +148,99 @@ if (-not $ideReMatch.Success -or -not $ideDoneMatch.Success) {
     throw "Не найдены IDE_RE / IDE_DONE в manager.py"
 }
 
+$rulesList = New-Object System.Collections.Generic.List[object]
+$cli1529Find = '48 85 C9 0F 84 ?? ?? ?? ?? 80 79 08 00 0F 85 ?? ?? ?? ?? 48 89 C8 E8 ?? ?? ?? ?? 48 8B 0C 24 48 89 8C 24 A8 00 00 00 48 8B 4C 24 08 48 89 4C 24 60'
+$cli1529Rep  = '48 85 C9 0F 84 ?? ?? ?? ?? 48 85 C9 90 0F 85 ?? ?? ?? ?? 48 89 C8 E8 ?? ?? ?? ?? 48 8B 0C 24 48 89 8C 24 A8 00 00 00 48 8B 4C 24 08 48 89 4C 24 60'
+$cli1528Find = '48 85 C9 0F 84 ?? ?? ?? ?? 80 79 08 00 0F 85 ?? ?? ?? ?? 48 89 C8 E8 ?? ?? ?? ?? 48 8B 0C 24 48 89 8C 24 98 00 00 00 48 8B 4C 24 08 48 89 4C 24 58'
+$cli1528Rep  = '48 85 C9 0F 84 ?? ?? ?? ?? 48 85 C9 90 0F 85 ?? ?? ?? ?? 48 89 C8 E8 ?? ?? ?? ?? 48 8B 0C 24 48 89 8C 24 98 00 00 00 48 8B 4C 24 08 48 89 4C 24 58'
+
+$rulesList.Add([ordered]@{
+    id      = 'cli-eligibility-x64-1529'
+    target  = 'cli'
+    type    = 'pe_hex'
+    arch    = 'x64'
+    enabled = $true
+    desc    = 'CLI eligibility screen off (x64, 1.5.29/1.5.30+)'
+    find    = $(if ($cli.Find -ne $cli1528Find) { $cli.Find } else { $cli1529Find })
+    replace = $(if ($cli.Find -ne $cli1528Find) { $cli.Replace } else { $cli1529Rep })
+})
+$rulesList.Add([ordered]@{
+    id      = 'cli-eligibility-x64-1528'
+    target  = 'cli'
+    type    = 'pe_hex'
+    arch    = 'x64'
+    enabled = $true
+    desc    = 'CLI eligibility screen off (x64, 1.5.28)'
+    find    = $cli1528Find
+    replace = $cli1528Rep
+})
+$rulesList.Add([ordered]@{
+    id      = 'cli-eligibility-x64'
+    target  = 'cli'
+    type    = 'pe_hex'
+    arch    = 'x64'
+    enabled = $true
+    desc    = 'CLI eligibility screen off (x64, legacy)'
+    find    = '48 85 C9 0F 84 ?? ?? ?? ?? 80 79 08 00 0F 85 ?? ?? ?? ?? 48 89 C8 90 E8 ?? ?? ?? ?? 48 89 84 24 E0 00 00 00 48 89 9C 24 E8 00 00 00 48 89 8C 24 F0 00 00 00'
+    replace = '48 85 C9 0F 84 ?? ?? ?? ?? 48 85 C9 90 0F 85 ?? ?? ?? ?? 48 89 C8 90 E8 ?? ?? ?? ?? 48 89 84 24 E0 00 00 00 48 89 9C 24 E8 00 00 00 48 89 8C 24 F0 00 00 00'
+})
+$rulesList.Add([ordered]@{
+    id      = 'manager-eligibility-x64-240'
+    target  = 'manager'
+    type    = 'pe_hex'
+    arch    = 'x64'
+    enabled = $true
+    desc    = 'Manager language_server hasValidAuth=true (x64, 2.40.0+ rsp+0x90)'
+    find    = $mgr240Find
+    replace = $mgr240Rep
+})
+$rulesList.Add([ordered]@{
+    id      = 'manager-eligibility-x64'
+    target  = 'manager'
+    type    = 'pe_hex'
+    arch    = 'x64'
+    enabled = $true
+    desc    = 'Manager language_server hasValidAuth=true (x64, 2.38.0 rsp+0x70/0x78)'
+    find    = $mgrFind
+    replace = $mgrRep
+})
+$rulesList.Add([ordered]@{
+    id      = 'extension-hub-x64-240'
+    target  = 'extension'
+    type    = 'pe_hex'
+    arch    = 'x64'
+    enabled = $true
+    desc    = 'Extension agy --hub hasValidAuth=true (x64, disp32 rsp+0x90)'
+    find    = $mgr240Find
+    replace = $mgr240Rep
+})
+$rulesList.Add([ordered]@{
+    id      = 'extension-hub-x64'
+    target  = 'extension'
+    type    = 'pe_hex'
+    arch    = 'x64'
+    enabled = $true
+    desc    = 'Extension agy --hub hasValidAuth=true (x64, rsp+0x70/0x78)'
+    find    = $extFind
+    replace = $extRep
+})
+$rulesList.Add([ordered]@{
+    id           = 'ide-eligibility-js'
+    target       = 'ide'
+    type         = 'js_regex'
+    arch         = 'any'
+    enabled      = $true
+    desc         = 'IDE main.js isGoogleInternal=true'
+    find         = $ideReMatch.Groups[1].Value
+    replace      = '${1}true'
+    done_literal = $ideDoneMatch.Groups[1].Value
+})
+
 $newObj = [ordered]@{
     schema_version = 2
     updated_at     = (Get-Date -Format 'yyyy-MM-dd')
     upstream       = 'QNIX-Dev/eligibility-antigravity-patcher'
-    rules          = @(
-        [ordered]@{
-            id      = 'cli-eligibility-x64'
-            target  = 'cli'
-            type    = 'pe_hex'
-            arch    = 'x64'
-            enabled = $true
-            desc    = 'CLI eligibility screen off (x64)'
-            find    = $cli.Find
-            replace = $cli.Replace
-        },
-        [ordered]@{
-            id      = 'manager-eligibility-x64'
-            target  = 'manager'
-            type    = 'pe_hex'
-            arch    = 'x64'
-            enabled = $true
-            desc    = 'Manager language_server hasValidAuth=true (x64, rsp+0x70/0x78)'
-            find    = $mgrFind
-            replace = $mgrRep
-        },
-        [ordered]@{
-            id      = 'extension-hub-x64'
-            target  = 'extension'
-            type    = 'pe_hex'
-            arch    = 'x64'
-            enabled = $true
-            desc    = 'Extension agy --hub hasValidAuth=true (x64, rsp+0x70/0x78)'
-            find    = $extFind
-            replace = $extRep
-        },
-        [ordered]@{
-            id           = 'ide-eligibility-js'
-            target       = 'ide'
-            type         = 'js_regex'
-            arch         = 'any'
-            enabled      = $true
-            desc         = 'IDE main.js isGoogleInternal=true'
-            find         = $ideReMatch.Groups[1].Value
-            replace      = '${1}true'
-            done_literal = $ideDoneMatch.Groups[1].Value
-        }
-    )
+    rules          = $rulesList.ToArray()
 }
 
 $jsonOut = ($newObj | ConvertTo-Json -Depth 6) + "`r`n"

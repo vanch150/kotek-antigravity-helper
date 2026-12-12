@@ -1,17 +1,47 @@
 {
     "schema_version":  2,
-    "updated_at":  "2026-12-04",
+    "updated_at":  "2026-12-13",
     "upstream":  "QNIX-Dev/eligibility-antigravity-patcher",
     "rules":  [
+                  {
+                      "id":  "cli-eligibility-x64-1529",
+                      "target":  "cli",
+                      "type":  "pe_hex",
+                      "arch":  "x64",
+                      "enabled":  true,
+                      "desc":  "CLI eligibility screen off (x64, 1.5.29/1.5.30+)",
+                      "find":  "48 85 C9 0F 84 ?? ?? ?? ?? 80 79 08 00 0F 85 ?? ?? ?? ?? 48 89 C8 E8 ?? ?? ?? ?? 48 8B 0C 24 48 89 8C 24 A8 00 00 00 48 8B 4C 24 08 48 89 4C 24 60",
+                      "replace":  "48 85 C9 0F 84 ?? ?? ?? ?? 48 85 C9 90 0F 85 ?? ?? ?? ?? 48 89 C8 E8 ?? ?? ?? ?? 48 8B 0C 24 48 89 8C 24 A8 00 00 00 48 8B 4C 24 08 48 89 4C 24 60"
+                  },
+                  {
+                      "id":  "cli-eligibility-x64-1528",
+                      "target":  "cli",
+                      "type":  "pe_hex",
+                      "arch":  "x64",
+                      "enabled":  true,
+                      "desc":  "CLI eligibility screen off (x64, 1.5.28)",
+                      "find":  "48 85 C9 0F 84 ?? ?? ?? ?? 80 79 08 00 0F 85 ?? ?? ?? ?? 48 89 C8 E8 ?? ?? ?? ?? 48 8B 0C 24 48 89 8C 24 98 00 00 00 48 8B 4C 24 08 48 89 4C 24 58",
+                      "replace":  "48 85 C9 0F 84 ?? ?? ?? ?? 48 85 C9 90 0F 85 ?? ?? ?? ?? 48 89 C8 E8 ?? ?? ?? ?? 48 8B 0C 24 48 89 8C 24 98 00 00 00 48 8B 4C 24 08 48 89 4C 24 58"
+                  },
                   {
                       "id":  "cli-eligibility-x64",
                       "target":  "cli",
                       "type":  "pe_hex",
                       "arch":  "x64",
                       "enabled":  true,
-                      "desc":  "CLI eligibility screen off (x64)",
+                      "desc":  "CLI eligibility screen off (x64, legacy)",
                       "find":  "48 85 C9 0F 84 ?? ?? ?? ?? 80 79 08 00 0F 85 ?? ?? ?? ?? 48 89 C8 90 E8 ?? ?? ?? ?? 48 89 84 24 E0 00 00 00 48 89 9C 24 E8 00 00 00 48 89 8C 24 F0 00 00 00",
                       "replace":  "48 85 C9 0F 84 ?? ?? ?? ?? 48 85 C9 90 0F 85 ?? ?? ?? ?? 48 89 C8 90 E8 ?? ?? ?? ?? 48 89 84 24 E0 00 00 00 48 89 9C 24 E8 00 00 00 48 89 8C 24 F0 00 00 00"
+                  },
+                  {
+                      "id":  "manager-eligibility-x64-240",
+                      "target":  "manager",
+                      "type":  "pe_hex",
+                      "arch":  "x64",
+                      "enabled":  true,
+                      "desc":  "Manager language_server hasValidAuth=true (x64, 2.40.0+ rsp+0x90)",
+                      "find":  "80 78 08 00 74 ?? 48 8B 94 24 90 00 00 00 48 89 50 60",
+                      "replace":  "C6 40 08 01 90 90 48 8B 94 24 90 00 00 00 48 89 50 60"
                   },
                   {
                       "id":  "manager-eligibility-x64",
@@ -19,9 +49,19 @@
                       "type":  "pe_hex",
                       "arch":  "x64",
                       "enabled":  true,
-                      "desc":  "Manager language_server hasValidAuth=true (x64, rsp+0x70/0x78)",
+                      "desc":  "Manager language_server hasValidAuth=true (x64, 2.38.0 rsp+0x70/0x78)",
                       "find":  "80 78 08 00 74 ?? 48 8B 54 24 ?? 48 89 50 60",
                       "replace":  "C6 40 08 01 90 90 48 8B 54 24 ?? 48 89 50 60"
+                  },
+                  {
+                      "id":  "extension-hub-x64-240",
+                      "target":  "extension",
+                      "type":  "pe_hex",
+                      "arch":  "x64",
+                      "enabled":  true,
+                      "desc":  "Extension agy --hub hasValidAuth=true (x64, disp32 rsp+0x90)",
+                      "find":  "80 78 08 00 74 ?? 48 8B 94 24 90 00 00 00 48 89 50 60",
+                      "replace":  "C6 40 08 01 90 90 48 8B 94 24 90 00 00 00 48 89 50 60"
                   },
                   {
                       "id":  "extension-hub-x64",

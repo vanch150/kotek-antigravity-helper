@@ -25,6 +25,11 @@
 * Полный откат к оригинальным файлам — одной кнопкой **«Откатить (.agybak)»** на Шаге 3.
 * Актуальные `signatures.json` подтягиваются автоматически с GitHub при каждом запуске.
 
+## Новое в v0.3.1
+
+* Поддержка **Antigravity Manager 2.40.0+** (`language_server.exe`, `disp32 [rsp+0x90]`) и **Antigravity CLI 1.5.29 / 1.5.30+** (`+0xa8/+0x60`) с сохранением обратной совместимости с 2.38.0 / 1.5.28.
+* MultiGate-логика в `antigravity_helper.ps1`: при наличии нескольких правил на один компонент (для разных версий) больше не выводятся ложные предупреждения для несовпавших версий.
+
 ## Новое в v0.3.0
 
 * `-Action close` — мягко закрывает окна `Antigravity*` и завершает процессы `Antigravity*`, `agy`, `language_server*`.
@@ -35,4 +40,4 @@
 ## Инструменты автора (`dev/`)
 
 * `dev\SYNC_SIGNATURES.bat` — в 1 клик синхронизирует свежие Windows x64/JS-сигнатуры из [QNIX-Dev/eligibility-antigravity-patcher](https://github.com/QNIX-Dev/eligibility-antigravity-patcher) в `signatures.json` и предлагает запушить в GitHub.
-* `dev\BUILD_RELEASE.bat` — собирает чистый `kotek-antigravity-helper-v0.3.0.zip` (без `dev/` и `.git/`) для публикации в GitHub Releases.
+* `dev\BUILD_RELEASE.bat` — собирает чистый `kotek-antigravity-helper-v0.3.1.zip` (без `dev/` и `.git/`) для публикации в GitHub Releases.
