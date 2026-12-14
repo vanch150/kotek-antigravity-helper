@@ -543,7 +543,7 @@ function Get-AgGoogleCli([switch]$Offline) {
     }
 }
 
-function Invoke-AgLoginCommand([string]$Exe, [switch]$Status) {
+function Invoke-AgLoginCommand([string]$Exe, [switch]$Status, [string]$ProxyUrl = '') {
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo.FileName = $Exe
     $proc.StartInfo.WorkingDirectory = [IO.Path]::GetDirectoryName($Exe)
@@ -552,6 +552,11 @@ function Invoke-AgLoginCommand([string]$Exe, [switch]$Status) {
     $proc.StartInfo.CreateNoWindow = $true
     $proc.StartInfo.RedirectStandardOutput = $true
     $proc.StartInfo.RedirectStandardError = $true
+    if (-not [string]::IsNullOrWhiteSpace($ProxyUrl)) {
+        $proc.StartInfo.EnvironmentVariables['HTTP_PROXY']  = $ProxyUrl
+        $proc.StartInfo.EnvironmentVariables['HTTPS_PROXY'] = $ProxyUrl
+        $proc.StartInfo.EnvironmentVariables['NO_PROXY']    = 'localhost,127.0.0.1'
+    }
     try {
         [void]$proc.Start()
         $outTask = $proc.StandardOutput.ReadToEndAsync()
@@ -579,6 +584,224 @@ function Invoke-AgLoginCommand([string]$Exe, [switch]$Status) {
         if ($text -match 'no such host|timed? out|connection refused|deadline exceeded') { return 'network' }
         return 'failed'
     } finally { $proc.Dispose() }
+}
+
+function Find-AgMitmDump {
+    $cmd = Get-Command 'mitmdump' -ErrorAction SilentlyContinue
+    if ($null -ne $cmd -and $cmd.Source -and (Test-Path -LiteralPath $cmd.Source -PathType Leaf)) {
+        return $cmd.Source
+    }
+    foreach ($baseRoot in @(
+        (Join-Path $env:APPDATA 'Python'),
+        (Join-Path $env:LOCALAPPDATA 'Programs\Python')
+    )) {
+        if (Test-Path -LiteralPath $baseRoot -PathType Container) {
+            $dirs = @(Get-ChildItem -LiteralPath $baseRoot -Directory -Filter 'Python*' -ErrorAction SilentlyContinue | Sort-Object Name -Descending)
+            foreach ($d in $dirs) {
+                $cand = Join-Path $d.FullName 'Scripts\mitmdump.exe'
+                if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
+            }
+        }
+    }
+    $pipCmd = Get-Command 'pip' -ErrorAction SilentlyContinue
+    if ($null -ne $pipCmd -and $pipCmd.Source) {
+        $cand = Join-Path (Split-Path -Parent $pipCmd.Source) 'mitmdump.exe'
+        if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
+    }
+    foreach ($pyName in @('python', 'py', 'python3')) {
+        if (-not (Get-Command $pyName -ErrorAction SilentlyContinue)) { continue }
+        try {
+            $pyPaths = & $pyName -c "import os, site, sysconfig; print(sysconfig.get_path('scripts') or ''); ub = site.getuserbase() or ''; print(os.path.join(ub, 'Python' + str(os.sys.version_info[0]) + str(os.sys.version_info[1]), 'Scripts')); print(os.path.join(ub, 'Scripts'))" 2>$null
+            foreach ($dirLine in @($pyPaths)) {
+                $dt = ([string]$dirLine).Trim()
+                if ($dt) {
+                    $cand = Join-Path $dt 'mitmdump.exe'
+                    if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
+                }
+            }
+        } catch {}
+    }
+    return ''
+}
+
+function Ensure-AgMitmDump {
+    $md = Find-AgMitmDump
+    if ($md) { return $md }
+    $pyExe = $null
+    foreach ($pyName in @('python', 'py', 'python3')) {
+        $c = Get-Command $pyName -ErrorAction SilentlyContinue
+        if ($null -ne $c -and $c.Source) { $pyExe = $c.Source; break }
+    }
+    if (-not $pyExe) {
+        throw 'Для входа Google AI Pro (tier-fix) нужен Python 3 (или установленный mitmproxy). Установи Python 3 с python.org и повтори.'
+    }
+    Write-Host '[*] Устанавливаю mitmproxy (для tier-fix входа Google AI Pro)...'
+    & $pyExe -m pip install --user --quiet mitmproxy
+    if ($LASTEXITCODE -ne 0) {
+        & $pyExe -m pip install --quiet mitmproxy
+        if ($LASTEXITCODE -ne 0) { throw 'Не удалось установить mitmproxy через pip.' }
+    }
+    $md = Find-AgMitmDump
+    if (-not $md) { throw 'mitmproxy установлен, но mitmdump.exe не найден.' }
+    return $md
+}
+
+function Ensure-AgMitmCert([string]$MitmDumpExe) {
+    $certPath = Join-Path $env:USERPROFILE '.mitmproxy\mitmproxy-ca-cert.cer'
+    if (-not (Test-Path -LiteralPath $certPath -PathType Leaf)) {
+        Write-Host '[*] Генерирую локальный CA-сертификат mitmproxy...'
+        $p = New-Object System.Diagnostics.Process
+        $p.StartInfo.FileName = $MitmDumpExe
+        $p.StartInfo.Arguments = '-q --listen-host 127.0.0.1 --listen-port 0'
+        $p.StartInfo.UseShellExecute = $false
+        $p.StartInfo.CreateNoWindow = $true
+        try {
+            [void]$p.Start()
+            for ($i = 0; $i -lt 40; $i++) {
+                if (Test-Path -LiteralPath $certPath -PathType Leaf) { break }
+                if ($p.HasExited) { break }
+                Start-Sleep -Milliseconds 250
+            }
+            if (-not $p.HasExited) { try { $p.Kill() } catch {} }
+        } finally { $p.Dispose() }
+        if (-not (Test-Path -LiteralPath $certPath -PathType Leaf)) {
+            throw "Не удалось создать сертификат mitmproxy ($certPath)."
+        }
+    }
+    $trusted = $false
+    try {
+        $foundCert = Get-ChildItem -Path 'Cert:\CurrentUser\Root' -ErrorAction SilentlyContinue | Where-Object { $_.Subject -like '*mitmproxy*' }
+        $trusted = ($null -ne $foundCert -and @($foundCert).Count -gt 0)
+    } catch {}
+    if (-not $trusted) {
+        Write-Host '[*] Добавляю сертификат mitmproxy в доверенные корневые текущего пользователя (подтверди окно Windows, если появится)...'
+        & "$env:SystemRoot\System32\certutil.exe" -addstore -user Root $certPath | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Сертификат mitmproxy не добавлен в доверенные — вход отменён.'
+        }
+    }
+}
+
+function Get-AgFreeLoopbackPort {
+    $l = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    try {
+        $l.Start()
+        return ([System.Net.IPEndPoint]$l.LocalEndpoint).Port
+    } finally {
+        $l.Stop()
+    }
+}
+
+function Test-AgLoopbackPortOpen([int]$Port) {
+    $tc = New-Object System.Net.Sockets.TcpClient
+    try {
+        $ar = $tc.BeginConnect([System.Net.IPAddress]::Loopback, $Port, $null, $null)
+        if ($ar.AsyncWaitHandle.WaitOne(200)) {
+            $tc.EndConnect($ar)
+            return $true
+        }
+        return $false
+    } catch { return $false } finally { $tc.Dispose() }
+}
+
+function Invoke-AgGoogleProSignIn([switch]$ResetStuck) {
+    $exe = Get-AgGoogleCli
+    $mitmExe = Ensure-AgMitmDump
+    Ensure-AgMitmCert $mitmExe
+
+    if ($ResetStuck) {
+        Reset-AgStuckAuth
+    } else {
+        $st0 = Invoke-AgLoginCommand $exe -Status
+        if ($st0 -eq 'success') {
+            try { [void](Backup-AgLocalSession -Quiet) } catch {}
+            Write-AgSignInResult 'success' 'cli'
+            Write-AgSessionStatus
+            return $true
+        }
+        if ((Test-AgCredExists) -or (Get-AgLastSignIn) -in @('region', 'eligibility', 'failed', 'no_plans')) {
+            Reset-AgStuckAuth
+        }
+    }
+
+    $port = Get-AgFreeLoopbackPort
+    $addonPath = Join-Path $env:TEMP ('kotek_ag_tierfix_' + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.py')
+    $addonCode = @'
+import json
+from mitmproxy import http
+
+HOSTS = {"daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"}
+TIER = "standard-tier"
+
+
+def request(flow: http.HTTPFlow) -> None:
+    if flow.request.pretty_host not in HOSTS:
+        return
+    if flow.request.path.endswith("v1internal:onboardUser"):
+        try:
+            data = json.loads(flow.request.get_text())
+        except Exception:
+            return
+        if data.get("tierId") != TIER:
+            data["tierId"] = TIER
+            flow.request.set_text(json.dumps(data))
+
+
+def response(flow: http.HTTPFlow) -> None:
+    if flow.request.pretty_host not in HOSTS:
+        return
+    if flow.request.path.endswith("v1internal:loadCodeAssist"):
+        try:
+            data = json.loads(flow.response.get_text())
+        except Exception:
+            return
+        if data.pop("ineligibleTiers", None) is not None:
+            flow.response.set_text(json.dumps(data))
+'@
+    [IO.File]::WriteAllText($addonPath, $addonCode, (New-Object Text.UTF8Encoding($false)))
+
+    $mitmProc = $null
+    try {
+        Write-Host "[*] Запускаю временный tier-fix прокси на 127.0.0.1:$port (только для cloudcode-pa.googleapis.com)..."
+        $mitmProc = New-Object System.Diagnostics.Process
+        $mitmProc.StartInfo.FileName = $mitmExe
+        $mitmProc.StartInfo.Arguments = "-q -s `"$addonPath`" --listen-host 127.0.0.1 --listen-port $port --allow-hosts `"^(daily-)?cloudcode-pa\.googleapis\.com$`""
+        $mitmProc.StartInfo.UseShellExecute = $false
+        $mitmProc.StartInfo.CreateNoWindow = $true
+        [void]$mitmProc.Start()
+
+        $ready = $false
+        for ($i = 0; $i -lt 120; $i++) {
+            if (Test-AgLoopbackPortOpen $port) { $ready = $true; break }
+            if ($mitmProc.HasExited) { break }
+            Start-Sleep -Milliseconds 250
+        }
+        if (-not $ready) {
+            throw 'Не удалось запустить локальный mitmdump для tier-fix.'
+        }
+
+        Write-Host '[*] Выбери аккаунт с подпиской Google AI Pro в открывшемся браузере. Вернись сюда после входа.'
+        $result = Invoke-AgLoginCommand $exe -ProxyUrl "http://127.0.0.1:$port"
+        if ($result -eq 'success') { $result = Invoke-AgLoginCommand $exe -Status }
+    } finally {
+        if ($null -ne $mitmProc) {
+            try {
+                if (-not $mitmProc.HasExited) { $mitmProc.Kill(); [void]$mitmProc.WaitForExit(2000) }
+            } catch {}
+            try { $mitmProc.Dispose() } catch {}
+        }
+        if (Test-Path -LiteralPath $addonPath -PathType Leaf) {
+            Remove-Item -LiteralPath $addonPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($result -eq 'signed_out') { $result = 'failed' }
+    if ($result -eq 'success') {
+        try { [void](Backup-AgLocalSession -Quiet) } catch {}
+    }
+    Write-AgSignInResult $result 'cli'
+    Write-AgSessionStatus
+    return ($result -eq 'success')
 }
 
 function Invoke-AgGoogleSignIn([switch]$ResetStuck) {

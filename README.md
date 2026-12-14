@@ -25,6 +25,10 @@
 * Полный откат к оригинальным файлам — одной кнопкой **«Откатить (.agybak)»** на Шаге 3.
 * Актуальные `signatures.json` подтягиваются автоматически с GitHub при каждом запуске.
 
+## Новое в v0.4.2
+
+* **Встроенный вход для Google AI Pro (`-Action login-pro` / `tier-fix`):** решает ошибку экрана `Select plan` (`free-tier: UNSUPPORTED_LOCATION`) для аккаунтов с активной подпиской **Google AI Pro (`standard-tier`)**. На время входа поднимает временный локальный `mitmdump` строго для `(daily-)?cloudcode-pa.googleapis.com` (с автопоиском `mitmdump.exe` в `AppData\Roaming\Python\*\Scripts` и автоустановкой через `pip`), убирает `ineligibleTiers` из `loadCodeAssist`, завершает авторизацию на `standard-tier`, сохраняет токен в `gemini:antigravity` + DPAPI-бэкап и сразу останавливает прокси.
+
 ## Новое в v0.4.1
 
 * **Автопроверка и сброс залипшего входа (`gemini:antigravity`):** модуль проверяет наличие токена в Windows Credential Manager (`[AG_CRED=present|missing]`, `[AG_BACKUP=present|missing]`), автоматически чистит залипший токен и кэш окна входа (`Cache`, `Code Cache`, `Session Storage`, `CachedData` — без удаления проектов и чатов) перед входом через CLI (`-Action relogin`).
@@ -53,4 +57,4 @@
 ## Инструменты автора (`dev/`)
 
 * `dev\SYNC_SIGNATURES.bat` — в 1 клик синхронизирует свежие Windows x64/JS-сигнатуры из [QNIX-Dev/eligibility-antigravity-patcher](https://github.com/QNIX-Dev/eligibility-antigravity-patcher) в `signatures.json` и предлагает запушить в GitHub.
-* `dev\BUILD_RELEASE.bat` — собирает чистый `kotek-antigravity-helper-v0.4.1.zip` (без `dev/`, `runtime/`, `kotek-transport/` и `.git/`) для публикации в GitHub Releases.
+* `dev\BUILD_RELEASE.bat` — собирает чистый `kotek-antigravity-helper-v0.4.2.zip` (без `dev/`, `runtime/`, `kotek-transport/` и `.git/`) для публикации в GitHub Releases.

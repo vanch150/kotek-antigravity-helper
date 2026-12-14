@@ -1,6 +1,6 @@
 ﻿#Requires -Version 5.1
 param(
-    [ValidateSet('menu', 'status', 'patch', 'restore', 'close', 'diagnose', 'login', 'relogin', 'backup-session', 'restore-session', 'export-session', 'import-session')]
+    [ValidateSet('menu', 'status', 'patch', 'restore', 'close', 'diagnose', 'login', 'relogin', 'login-pro', 'backup-session', 'restore-session', 'export-session', 'import-session')]
     [string]$Action = 'menu',
     [ValidateSet('all', 'ide', 'cli', 'manager', 'extension')]
     [string]$Target = 'all',
@@ -891,7 +891,7 @@ function Invoke-HelperAction([string]$Act, [string]$Tgt, [string]$Override) {
         return [bool](Stop-AntigravityProcesses)
     }
 
-    if ($Act -in @('diagnose', 'login', 'relogin', 'backup-session', 'restore-session', 'export-session', 'import-session')) {
+    if ($Act -in @('diagnose', 'login', 'relogin', 'login-pro', 'backup-session', 'restore-session', 'export-session', 'import-session')) {
         if (-not $script:HasSignIn) {
             Write-Err "Файл antigravity_signin.ps1 не найден или повреждён ($signInScript). Обнови модуль целиком из ZIP."
             return $false
@@ -917,7 +917,7 @@ function Invoke-HelperAction([string]$Act, [string]$Tgt, [string]$Override) {
                 return $false
             }
         }
-        if ($Act -in @('relogin', 'restore-session', 'import-session') -or ($Act -eq 'login' -and $ForceClose)) {
+        if ($Act -in @('relogin', 'login-pro', 'restore-session', 'import-session') -or ($Act -eq 'login' -and $ForceClose)) {
             $running = @(Test-AntigravityProcessesRunning)
             if ($running.Count -gt 0 -and $ForceClose) {
                 Write-Info 'Закрываю запущенные процессы Antigravity перед операцией с сессией...'
@@ -942,6 +942,9 @@ function Invoke-HelperAction([string]$Act, [string]$Tgt, [string]$Override) {
                 return $true
             }
             if ($Offline) { throw 'Для входа нужен интернет. Убери параметр -Offline.' }
+            if ($Act -eq 'login-pro') {
+                return [bool](Invoke-AgGoogleProSignIn -ResetStuck)
+            }
             if ($Act -eq 'relogin') {
                 return [bool](Invoke-AgGoogleSignIn -ResetStuck)
             }
@@ -1157,11 +1160,11 @@ if ($MyInvocation.InvocationName -ne '.') {
             Write-Host "2. Применить патч (с бэкапом *.agybak)"
             Write-Host "3. Откатить патч из *.agybak"
             Write-Host "4. Проверить последний вход и токен сессии"
-            Write-Host "5. Войти через Google CLI (со сбросом залипшего кэша)"
-            Write-Host "6. Локальный бэкап сессии (сохранить / восстановить)"
-            Write-Host "7. Перенести сессию между ПК (экспорт / импорт .agysess)"
-            Write-Host "8. Проверить страну аккаунта в браузере"
-            Write-Host "9. Открыть Antigravity Web"
+            Write-Host "5. Войти с Google AI Pro (tier-fix — обход Select plan)"
+            Write-Host "6. Обычный вход через Google CLI (со сбросом кэша)"
+            Write-Host "7. Локальный бэкап сессии (сохранить / восстановить)"
+            Write-Host "8. Перенести сессию между ПК (экспорт / импорт .agysess)"
+            Write-Host "9. Проверить страну аккаунта / открыть Antigravity Web"
             Write-Host "0. Выход"
             $choice = Read-Host "Выбери действие"
             switch ($choice.Trim()) {
@@ -1169,7 +1172,8 @@ if ($MyInvocation.InvocationName -ne '.') {
                 '2' { Sync-RemoteSignatures $SignaturesUrl $SignaturesPath; [void](Invoke-HelperAction 'patch' $Target $CustomPath) }
                 '3' { [void](Invoke-HelperAction 'restore' $Target $CustomPath) }
                 '4' { [void](Invoke-HelperAction 'diagnose' $Target $CustomPath) }
-                '5' {
+                '5' { [void](Invoke-HelperAction 'login-pro' $Target $CustomPath) }
+                '6' {
                     $ansReset = Read-Host "Сбросить залипший токен и кэш входа перед входом? (Y/n)"
                     if ([string]::IsNullOrWhiteSpace($ansReset) -or $ansReset.Trim().ToLowerInvariant() -ne 'n') {
                         [void](Invoke-HelperAction 'relogin' $Target $CustomPath)
@@ -1177,12 +1181,12 @@ if ($MyInvocation.InvocationName -ne '.') {
                         [void](Invoke-HelperAction 'login' $Target $CustomPath)
                     }
                 }
-                '6' {
+                '7' {
                     $sub = Read-Host "  [1] Сохранить текущую сессию  [2] Восстановить из локального бэкапа"
                     if ($sub.Trim() -eq '1') { [void](Invoke-HelperAction 'backup-session' $Target $CustomPath) }
                     elseif ($sub.Trim() -eq '2') { [void](Invoke-HelperAction 'restore-session' $Target $CustomPath) }
                 }
-                '7' {
+                '8' {
                     $sub = Read-Host "  [1] Экспорт в файл .agysess (с этого ПК)  [2] Импорт из .agysess (на этот ПК)"
                     if ($sub.Trim() -eq '1') {
                         $defOut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'antigravity_session.agysess'
@@ -1199,8 +1203,11 @@ if ($MyInvocation.InvocationName -ne '.') {
                         $SessionPassword = ''
                     }
                 }
-                '8' { Start-Process 'https://policies.google.com/terms' }
-                '9' { Start-Process 'https://antigravity.google.com/' }
+                '9' {
+                    $sub = Read-Host "  [1] Проверить страну аккаунта (Google Terms)  [2] Открыть Antigravity Web"
+                    if ($sub.Trim() -eq '1') { Start-Process 'https://policies.google.com/terms' }
+                    elseif ($sub.Trim() -eq '2') { Start-Process 'https://antigravity.google.com/' }
+                }
                 '0' { break }
                 default { Write-Warn "Неизвестный пункт: $choice" }
             }
