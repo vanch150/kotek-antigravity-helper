@@ -25,6 +25,12 @@
 * Полный откат к оригинальным файлам — одной кнопкой **«Откатить (.agybak)»** на Шаге 3.
 * Актуальные `signatures.json` подтягиваются автоматически с GitHub при каждом запуске.
 
+## Новое в v0.4.0
+
+* Диагностика и вход Google (`antigravity_signin.ps1`): `-Action diagnose` разбирает журнал последнего входа (`[AG_LOGIN=region|verify|success|...]`), `-Action login` выполняет авторизацию через официальный подписанный Google CLI с проверкой SHA-512 и Authenticode.
+* Один проход сканирования и двойной патч `agy.exe` (`cli` + `extension`): исправлена перезапись `.agybak` при наличии обоих гейтов, снижен расход памяти и I/O (чтение только исполняемых секций и точечная запись патча).
+* Таймаут 8 с и проверка схемы `schema_version = 2` при онлайн-синхронизации `signatures.json`, честные коды возврата (`EXIT 1` при ошибках патча/отката), очистка кэша V8 в `%APPDATA%\Antigravity`.
+
 ## Новое в v0.3.1
 
 * Поддержка **Antigravity Manager 2.40.0+** (`language_server.exe`, `disp32 [rsp+0x90]`) и **Antigravity CLI 1.5.29 / 1.5.30+** (`+0xa8/+0x60`) с сохранением обратной совместимости с 2.38.0 / 1.5.28.
@@ -40,4 +46,4 @@
 ## Инструменты автора (`dev/`)
 
 * `dev\SYNC_SIGNATURES.bat` — в 1 клик синхронизирует свежие Windows x64/JS-сигнатуры из [QNIX-Dev/eligibility-antigravity-patcher](https://github.com/QNIX-Dev/eligibility-antigravity-patcher) в `signatures.json` и предлагает запушить в GitHub.
-* `dev\BUILD_RELEASE.bat` — собирает чистый `kotek-antigravity-helper-v0.3.1.zip` (без `dev/` и `.git/`) для публикации в GitHub Releases.
+* `dev\BUILD_RELEASE.bat` — собирает чистый `kotek-antigravity-helper-v0.4.0.zip` (без `dev/`, `runtime/`, `kotek-transport/` и `.git/`) для публикации в GitHub Releases.

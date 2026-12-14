@@ -1,6 +1,6 @@
 ﻿#Requires -Version 5.1
 param(
-    [ValidateSet('menu', 'status', 'patch', 'restore', 'close')]
+    [ValidateSet('menu', 'status', 'patch', 'restore', 'close', 'diagnose', 'login')]
     [string]$Action = 'menu',
     [ValidateSet('all', 'ide', 'cli', 'manager', 'extension')]
     [string]$Target = 'all',
@@ -15,6 +15,14 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 $ErrorActionPreference = 'Stop'
 
 $script:HelperRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$script:HelperVersion = '0.4.0'
+$verTxtPath = Join-Path $script:HelperRoot 'version.txt'
+if (Test-Path -LiteralPath $verTxtPath -PathType Leaf) {
+    try {
+        $vRead = ([string](Get-Content -LiteralPath $verTxtPath -TotalCount 1 -Encoding UTF8)).Trim()
+        if ($vRead) { $script:HelperVersion = $vRead }
+    } catch {}
+}
 if ([string]::IsNullOrWhiteSpace($SignaturesPath)) {
     $SignaturesPath = Join-Path $script:HelperRoot 'signatures.json'
 }
@@ -24,7 +32,29 @@ function Write-Ok([string]$Msg)   { Write-Host "[OK] $Msg" -ForegroundColor Gree
 function Write-Warn([string]$Msg) { Write-Host "[!] $Msg" -ForegroundColor Yellow }
 function Write-Err([string]$Msg)  { Write-Host "[X] $Msg" -ForegroundColor Red }
 
-# Fast native C# 5 PE executable-section scanner (zero external dependencies, scans 100 MB in <50 ms)
+$signInScript = Join-Path $script:HelperRoot 'antigravity_signin.ps1'
+$script:HasSignIn = $false
+if (Test-Path -LiteralPath $signInScript -PathType Leaf) {
+    . $signInScript
+    if ((Get-Command Get-AgLastSignIn -ErrorAction SilentlyContinue) -and
+        (Get-Command Write-AgSignInResult -ErrorAction SilentlyContinue) -and
+        (Get-Command Invoke-AgGoogleSignIn -ErrorAction SilentlyContinue)) {
+        $script:HasSignIn = $true
+    }
+}
+if ($MyInvocation.InvocationName -ne '.' -and $Action -in @('diagnose','login')) {
+    try {
+        if (-not $script:HasSignIn) {
+            throw "Файл antigravity_signin.ps1 не найден или повреждён ($signInScript). Обнови модуль целиком из ZIP."
+        }
+        if ($Action -eq 'diagnose') { Write-AgSignInResult (Get-AgLastSignIn); return }
+        if ($Offline) { throw 'Для входа нужен интернет. Убери параметр -Offline.' }
+        if (-not (Invoke-AgGoogleSignIn)) { exit 1 }
+        return
+    } catch { Write-Err $_.Exception.Message; exit 1 }
+}
+
+# Fast native C# 5 PE executable-section scanner (single-pass section read, in-place patch & slice verify)
 if (-not ('KotekAgyPeScanner' -as [type])) {
     $csCode = @'
 using System;
@@ -42,6 +72,12 @@ public static class KotekAgyPeScanner
         public string Error;
     }
 
+    private sealed class ExecSection
+    {
+        public long FileOffset;
+        public byte[] Data;
+    }
+
     private static string GetArch(ushort machine)
     {
         if (machine == 0x8664) return "x64";
@@ -50,9 +86,24 @@ public static class KotekAgyPeScanner
         return "other";
     }
 
+    public static bool TryValidateHexPair(string findHex, string replaceHex)
+    {
+        try
+        {
+            byte[] fb, rb;
+            bool[] fm, rm;
+            ParseHex(findHex, out fb, out fm);
+            ParseHex(replaceHex, out rb, out rm);
+            if (fb.Length == 0 || fb.Length != rb.Length) return false;
+            for (int i = 0; i < fm.Length; i++) { if (fm[i]) return true; }
+            return false;
+        }
+        catch { return false; }
+    }
+
     private static void ParseHex(string hex, out byte[] bytes, out bool[] mask)
     {
-        string[] parts = hex.Trim().Split(new char[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        string[] parts = (hex ?? "").Trim().Split(new char[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
         bytes = new byte[parts.Length];
         mask = new bool[parts.Length];
         for (int i = 0; i < parts.Length; i++)
@@ -70,11 +121,11 @@ public static class KotekAgyPeScanner
         }
     }
 
-    private static int FindInRange(byte[] data, int start, int length, byte[] pat, bool[] mask, List<int> hits)
+    private static int FindInBuffer(byte[] data, long fileOffsetBase, byte[] pat, bool[] mask, List<long> hits)
     {
         int patLen = pat.Length;
-        if (patLen == 0 || length < patLen) return 0;
-        int end = start + length - patLen;
+        if (patLen == 0 || data.Length < patLen) return 0;
+        int end = data.Length - patLen;
         int anchorIdx = -1;
         for (int k = 0; k < patLen; k++)
         {
@@ -83,7 +134,7 @@ public static class KotekAgyPeScanner
         if (anchorIdx < 0) return 0;
         byte anchorByte = pat[anchorIdx];
 
-        int pos = start + anchorIdx;
+        int pos = anchorIdx;
         int maxAnchor = end + anchorIdx;
         while (pos <= maxAnchor)
         {
@@ -97,12 +148,84 @@ public static class KotekAgyPeScanner
             }
             if (ok)
             {
-                hits.Add(cand);
+                hits.Add(fileOffsetBase + cand);
                 if (hits.Count > 1) return hits.Count;
             }
             pos = found + 1;
         }
         return hits.Count;
+    }
+
+    private static bool ReadExact(FileStream fs, byte[] buf, int count)
+    {
+        int off = 0;
+        while (off < count)
+        {
+            int r = fs.Read(buf, off, count - off);
+            if (r <= 0) return false;
+            off += r;
+        }
+        return true;
+    }
+
+    private static string LoadExecSections(string filePath, out string arch, out List<ExecSection> sections, out string errMsg)
+    {
+        arch = "";
+        sections = new List<ExecSection>();
+        errMsg = null;
+        try
+        {
+            using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                long fileLen = fs.Length;
+                if (fileLen < 0x40) return "not_pe";
+                byte[] dos = new byte[0x40];
+                if (!ReadExact(fs, dos, 0x40) || dos[0] != 0x4D || dos[1] != 0x5A) return "not_pe";
+                int peOff = BitConverter.ToInt32(dos, 0x3C);
+                if (peOff <= 0 || (long)peOff + 24 > fileLen) return "not_pe";
+
+                fs.Seek(peOff, SeekOrigin.Begin);
+                byte[] peHdr = new byte[24];
+                if (!ReadExact(fs, peHdr, 24) || peHdr[0] != 0x50 || peHdr[1] != 0x45 || peHdr[2] != 0 || peHdr[3] != 0) return "not_pe";
+
+                ushort machine = BitConverter.ToUInt16(peHdr, 4);
+                arch = GetArch(machine);
+                ushort numSec = BitConverter.ToUInt16(peHdr, 6);
+                ushort optSize = BitConverter.ToUInt16(peHdr, 20);
+                long secTable = (long)peOff + 24 + optSize;
+                if (numSec == 0 || secTable + (long)numSec * 40 > fileLen) return "ok";
+
+                fs.Seek(secTable, SeekOrigin.Begin);
+                byte[] secBytes = new byte[numSec * 40];
+                if (!ReadExact(fs, secBytes, secBytes.Length)) return "not_pe";
+
+                for (int i = 0; i < numSec; i++)
+                {
+                    int off = i * 40;
+                    uint rawSize = BitConverter.ToUInt32(secBytes, off + 16);
+                    uint rawPtr = BitConverter.ToUInt32(secBytes, off + 20);
+                    uint chars = BitConverter.ToUInt32(secBytes, off + 36);
+                    if ((chars & 0x20000000u) != 0 && rawSize > 0 && rawSize <= (uint)int.MaxValue && (long)rawPtr + (long)rawSize <= fileLen)
+                    {
+                        byte[] buf = new byte[rawSize];
+                        fs.Seek((long)rawPtr, SeekOrigin.Begin);
+                        if (ReadExact(fs, buf, (int)rawSize))
+                        {
+                            ExecSection es = new ExecSection();
+                            es.FileOffset = (long)rawPtr;
+                            es.Data = buf;
+                            sections.Add(es);
+                        }
+                    }
+                }
+                return "ok";
+            }
+        }
+        catch (Exception ex)
+        {
+            errMsg = ex.Message;
+            return "error";
+        }
     }
 
     public static string Sha256(string path)
@@ -115,153 +238,268 @@ public static class KotekAgyPeScanner
         }
     }
 
-    public static ScanResult InspectOrPatch(string filePath, string backupPath, string findHex, string replaceHex, string expectedArch, bool dryRun, bool createBackup)
+    public static ScanResult[] ScanBatch(string filePath, string[] findHexes, string[] replaceHexes, string[] expectedArches)
     {
-        ScanResult res = new ScanResult();
-        res.Offset = -1;
-        try
+        int n = findHexes != null ? findHexes.Length : 0;
+        ScanResult[] results = new ScanResult[n];
+        for (int i = 0; i < n; i++)
         {
-            byte[] data = File.ReadAllBytes(filePath);
-            if (data.Length < 0x40 || data[0] != 0x4D || data[1] != 0x5A)
-            {
-                res.Status = "not_pe";
-                return res;
-            }
-            int peOff = BitConverter.ToInt32(data, 0x3C);
-            if (peOff <= 0 || peOff + 24 > data.Length || data[peOff] != 0x50 || data[peOff + 1] != 0x45 || data[peOff + 2] != 0 || data[peOff + 3] != 0)
-            {
-                res.Status = "not_pe";
-                return res;
-            }
-            ushort machine = BitConverter.ToUInt16(data, peOff + 4);
-            res.Arch = GetArch(machine);
-            if (!string.IsNullOrEmpty(expectedArch) && expectedArch != "any" && res.Arch != expectedArch)
-            {
-                res.Status = "arch_mismatch";
-                return res;
-            }
+            results[i] = new ScanResult();
+            results[i].Offset = -1;
+        }
+        if (n == 0) return results;
 
-            ushort numSec = BitConverter.ToUInt16(data, peOff + 6);
-            ushort optSize = BitConverter.ToUInt16(data, peOff + 20);
-            int secTable = peOff + 24 + optSize;
-
-            byte[] findBytes, repBytes;
-            bool[] findMask, repMask;
-            ParseHex(findHex, out findBytes, out findMask);
-            ParseHex(replaceHex, out repBytes, out repMask);
-            if (findBytes.Length != repBytes.Length || findBytes.Length == 0)
+        string arch;
+        List<ExecSection> sections;
+        string loadErr;
+        string loadStatus = LoadExecSections(filePath, out arch, out sections, out loadErr);
+        if (loadStatus != "ok")
+        {
+            for (int i = 0; i < n; i++)
             {
-                res.Status = "error";
-                res.Error = "Length mismatch between find and replace patterns";
-                return res;
+                results[i].Status = loadStatus;
+                results[i].Error = loadErr;
             }
+            return results;
+        }
 
-            List<int> origHits = new List<int>();
-            List<int> doneHits = new List<int>();
-            for (int i = 0; i < numSec; i++)
+        for (int i = 0; i < n; i++)
+        {
+            ScanResult res = results[i];
+            res.Arch = arch;
+            try
             {
-                int off = secTable + i * 40;
-                if (off + 40 > data.Length) break;
-                uint rawSize = BitConverter.ToUInt32(data, off + 16);
-                uint rawPtr = BitConverter.ToUInt32(data, off + 20);
-                uint chars = BitConverter.ToUInt32(data, off + 36);
-                if ((chars & 0x20000000u) != 0 && rawSize > 0 && (long)rawPtr + (long)rawSize <= data.Length)
+                string expArch = (expectedArches != null && i < expectedArches.Length) ? expectedArches[i] : "";
+                if (!string.IsNullOrEmpty(expArch) && expArch != "any" && arch != expArch)
                 {
-                    FindInRange(data, (int)rawPtr, (int)rawSize, findBytes, findMask, origHits);
-                    FindInRange(data, (int)rawPtr, (int)rawSize, repBytes, repMask, doneHits);
+                    res.Status = "arch_mismatch";
+                    continue;
+                }
+                byte[] findBytes, repBytes;
+                bool[] findMask, repMask;
+                ParseHex(findHexes[i], out findBytes, out findMask);
+                ParseHex(replaceHexes[i], out repBytes, out repMask);
+                if (findBytes.Length != repBytes.Length || findBytes.Length == 0)
+                {
+                    res.Status = "error";
+                    res.Error = "Length mismatch between find and replace patterns";
+                    continue;
+                }
+
+                List<long> origHits = new List<long>();
+                List<long> doneHits = new List<long>();
+                for (int s = 0; s < sections.Count; s++)
+                {
+                    FindInBuffer(sections[s].Data, sections[s].FileOffset, findBytes, findMask, origHits);
+                    FindInBuffer(sections[s].Data, sections[s].FileOffset, repBytes, repMask, doneHits);
+                    if (origHits.Count > 1 || doneHits.Count > 1 || (origHits.Count > 0 && doneHits.Count > 0)) break;
+                }
+
+                if (origHits.Count > 1 || doneHits.Count > 1 || (origHits.Count > 0 && doneHits.Count > 0))
+                {
+                    res.Status = "ambiguous";
+                }
+                else if (origHits.Count == 0 && doneHits.Count == 1)
+                {
+                    res.Status = "already_patched";
+                    res.Offset = (int)doneHits[0];
+                }
+                else if (origHits.Count == 0)
+                {
+                    res.Status = "no_match";
+                }
+                else
+                {
+                    res.Status = "ready";
+                    res.Offset = (int)origHits[0];
                 }
             }
+            catch (Exception ex)
+            {
+                res.Status = "error";
+                res.Error = ex.Message;
+            }
+        }
+        return results;
+    }
 
-            if (origHits.Count > 1 || doneHits.Count > 1 || (origHits.Count > 0 && doneHits.Count > 0))
-            {
-                res.Status = "ambiguous";
-                return res;
-            }
-            if (origHits.Count == 0 && doneHits.Count == 1)
-            {
-                res.Status = "already_patched";
-                res.Offset = doneHits[0];
-                return res;
-            }
-            if (origHits.Count == 0)
-            {
-                res.Status = "no_match";
-                return res;
-            }
-
-            int pos = origHits[0];
-            res.Offset = pos;
-            if (dryRun)
-            {
-                res.Status = "ready";
-                return res;
-            }
-
+    public static ScanResult ApplyPatches(string filePath, string backupPath, int[] offsets, string[] findHexes, string[] replaceHexes, bool createBackup)
+    {
+        ScanResult res = new ScanResult();
+        res.Offset = (offsets != null && offsets.Length > 0) ? offsets[0] : -1;
+        if (offsets == null || offsets.Length == 0)
+        {
+            res.Status = "error";
+            res.Error = "No patches specified";
+            return res;
+        }
+        bool backupWritten = false;
+        try
+        {
             if (createBackup)
             {
                 File.Copy(filePath, backupPath, true);
                 if (Sha256(filePath) != Sha256(backupPath))
                 {
+                    try { File.Delete(backupPath); } catch { }
                     res.Status = "error";
                     res.Error = "Backup SHA-256 verification failed";
                     return res;
                 }
+                backupWritten = true;
             }
 
-            for (int j = 0; j < repBytes.Length; j++)
-            {
-                if (repMask[j]) data[pos + j] = repBytes[j];
-            }
+            List<byte[]> patches = new List<byte[]>(offsets.Length);
+            List<bool[]> masks = new List<bool[]>(offsets.Length);
 
-            try
+            using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
             {
-                File.WriteAllBytes(filePath, data);
-                byte[] verify = File.ReadAllBytes(filePath);
-                for (int j = 0; j < repBytes.Length; j++)
+                for (int i = 0; i < offsets.Length; i++)
                 {
-                    if (repMask[j] && verify[pos + j] != repBytes[j])
+                    byte[] findBytes, repBytes;
+                    bool[] findMask, repMask;
+                    ParseHex(findHexes[i], out findBytes, out findMask);
+                    ParseHex(replaceHexes[i], out repBytes, out repMask);
+                    if (findBytes.Length != repBytes.Length || findBytes.Length == 0)
                     {
-                        throw new IOException("Post-write verification mismatch at byte " + j);
+                        throw new InvalidOperationException("Length mismatch between find and replace patterns");
+                    }
+                    long pos = (long)offsets[i];
+                    if (pos < 0 || pos + repBytes.Length > fs.Length)
+                    {
+                        throw new IOException("Patch offset out of file bounds");
+                    }
+                    byte[] cur = new byte[repBytes.Length];
+                    fs.Seek(pos, SeekOrigin.Begin);
+                    if (!ReadExact(fs, cur, cur.Length))
+                    {
+                        throw new IOException("Failed to read target bytes before patch");
+                    }
+                    for (int j = 0; j < findBytes.Length; j++)
+                    {
+                        if (findMask[j] && cur[j] != findBytes[j])
+                        {
+                            throw new IOException("Pre-write verification mismatch at byte " + j);
+                        }
+                    }
+                    for (int j = 0; j < repBytes.Length; j++)
+                    {
+                        if (repMask[j]) cur[j] = repBytes[j];
+                    }
+                    patches.Add(cur);
+                    masks.Add(repMask);
+                }
+
+                for (int i = 0; i < offsets.Length; i++)
+                {
+                    fs.Seek((long)offsets[i], SeekOrigin.Begin);
+                    fs.Write(patches[i], 0, patches[i].Length);
+                }
+                fs.Flush(true);
+
+                for (int i = 0; i < offsets.Length; i++)
+                {
+                    byte[] verify = new byte[patches[i].Length];
+                    fs.Seek((long)offsets[i], SeekOrigin.Begin);
+                    if (!ReadExact(fs, verify, verify.Length))
+                    {
+                        throw new IOException("Failed to read back patched bytes");
+                    }
+                    for (int j = 0; j < verify.Length; j++)
+                    {
+                        if (masks[i][j] && verify[j] != patches[i][j])
+                        {
+                            throw new IOException("Post-write verification mismatch at byte " + j);
+                        }
                     }
                 }
-                res.Status = "patched";
-                return res;
             }
-            catch (Exception ex)
-            {
-                if (File.Exists(backupPath)) { try { File.Copy(backupPath, filePath, true); } catch { } }
-                res.Status = "error";
-                res.Error = ex.Message;
-                return res;
-            }
+            res.Status = "patched";
+            return res;
         }
         catch (Exception ex)
         {
+            if (backupWritten && File.Exists(backupPath))
+            {
+                try { File.Copy(backupPath, filePath, true); } catch { }
+            }
             res.Status = "error";
             res.Error = ex.Message;
             return res;
         }
+    }
+
+    public static ScanResult InspectOrPatch(string filePath, string backupPath, string findHex, string replaceHex, string expectedArch, bool dryRun, bool createBackup)
+    {
+        ScanResult[] batch = ScanBatch(filePath, new string[] { findHex }, new string[] { replaceHex }, new string[] { expectedArch });
+        ScanResult res = batch[0];
+        if (dryRun || res.Status != "ready") return res;
+        ScanResult pres = ApplyPatches(filePath, backupPath, new int[] { res.Offset }, new string[] { findHex }, new string[] { replaceHex }, createBackup);
+        pres.Arch = res.Arch;
+        return pres;
     }
 }
 '@
     Add-Type -TypeDefinition $csCode -Language CSharp
 }
 
+function Test-SignaturesSchema($Parsed) {
+    if ($null -eq $Parsed -or $null -eq $Parsed.rules) { return $false }
+    if ($null -ne $Parsed.schema_version -and [int]$Parsed.schema_version -ne 2) { return $false }
+    $enabledRules = @($Parsed.rules | Where-Object { $_.enabled -eq $true })
+    if ($enabledRules.Count -eq 0) { return $false }
+    foreach ($r in $enabledRules) {
+        if ([string]::IsNullOrWhiteSpace([string]$r.id) -or
+            [string]::IsNullOrWhiteSpace([string]$r.target) -or
+            [string]::IsNullOrWhiteSpace([string]$r.find) -or
+            [string]::IsNullOrWhiteSpace([string]$r.replace)) {
+            return $false
+        }
+        if ($r.type -eq 'js_regex') {
+            if ([string]::IsNullOrWhiteSpace([string]$r.done_literal)) { return $false }
+        } else {
+            if (-not [KotekAgyPeScanner]::TryValidateHexPair([string]$r.find, [string]$r.replace)) { return $false }
+        }
+    }
+    return $true
+}
+
 function Sync-RemoteSignatures([string]$Url, [string]$LocalPath) {
     if ($Offline -or [string]::IsNullOrWhiteSpace($Url)) { return }
+    $resp = $null
+    $sr = $null
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $wc = New-Object System.Net.WebClient
-        $wc.Encoding = [System.Text.Encoding]::UTF8
-        $wc.Headers.Add('User-Agent', 'KotekAntigravityHelper/0.3.1')
-        $raw = $wc.DownloadString($Url)
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.UserAgent = "KotekAntigravityHelper/$script:HelperVersion"
+        $req.Timeout = 8000
+        $req.ReadWriteTimeout = 8000
+        $req.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate
+        $resp = $req.GetResponse()
+        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        $raw = $sr.ReadToEnd()
         $parsed = $raw | ConvertFrom-Json
-        if ($null -ne $parsed -and $null -ne $parsed.rules -and @($parsed.rules).Count -gt 0) {
-            [System.IO.File]::WriteAllText($LocalPath, $raw, (New-Object System.Text.UTF8Encoding($false)))
+        if (Test-SignaturesSchema $parsed) {
+            $crlf = ($raw -replace '\r?\n', "`r`n")
+            if (-not $crlf.EndsWith("`r`n")) { $crlf += "`r`n" }
+            $tmpPath = $LocalPath + '.tmp_' + [Guid]::NewGuid().ToString('N').Substring(0, 6)
+            try {
+                [System.IO.File]::WriteAllText($tmpPath, $crlf, (New-Object System.Text.UTF8Encoding($false)))
+                [System.IO.File]::Copy($tmpPath, $LocalPath, $true)
+            } finally {
+                if (Test-Path -LiteralPath $tmpPath -PathType Leaf) {
+                    Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+                }
+            }
             Write-Ok "Сигнатуры обновлены с GitHub (обновлено: $($parsed.updated_at))"
+        } else {
+            Write-Warn "Онлайн signatures.json не прошёл проверку схемы — оставлен локальный файл."
         }
     } catch {
         Write-Info "Использую локальный signatures.json (онлайн-проверка пропущена)"
+    } finally {
+        if ($null -ne $sr) { try { $sr.Dispose() } catch {} }
+        if ($null -ne $resp) { try { $resp.Close() } catch {} }
     }
 }
 
@@ -400,55 +638,71 @@ function Get-AntigravitySearchRoots {
 
 function Find-AntigravityTargets([string]$FilterTarget = 'all', [string]$OverridePath = '') {
     $results = New-Object System.Collections.Generic.List[object]
-    $seen = @{}
+    $byPath  = @{}
 
-    function Add-Target([string]$Kind, [string]$Path) {
+    function Add-Target([string]$Kind, [string]$Path, [string[]]$ExtraKinds = @()) {
         if ([string]::IsNullOrWhiteSpace($Path)) { return }
         if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
         $full = [System.IO.Path]::GetFullPath($Path)
-        $key = "$Kind|$($full.ToLowerInvariant())"
-        if ($seen.ContainsKey($key)) { return }
-        $seen[$key] = $true
-        $results.Add([PSCustomObject]@{
+        $pathKey = $full.ToLowerInvariant()
+        $allKinds = New-Object System.Collections.Generic.List[string]
+        $allKinds.Add($Kind)
+        foreach ($ek in $ExtraKinds) {
+            if ($ek -and -not $allKinds.Contains($ek)) { $allKinds.Add($ek) }
+        }
+        if ($byPath.ContainsKey($pathKey)) {
+            $existing = $byPath[$pathKey]
+            foreach ($ak in $allKinds) {
+                if (-not ($existing.Kinds -contains $ak)) {
+                    $existing.Kinds = @($existing.Kinds) + $ak
+                }
+            }
+            return
+        }
+        $obj = [PSCustomObject]@{
             Kind   = $Kind
+            Kinds  = $allKinds.ToArray()
             Path   = $full
             Backup = ($full + '.agybak')
             HasBak = (Test-Path -LiteralPath ($full + '.agybak') -PathType Leaf)
-        })
+        }
+        $byPath[$pathKey] = $obj
+        $results.Add($obj)
     }
 
     if (-not [string]::IsNullOrWhiteSpace($OverridePath)) {
         try { $script:CustomTargetPath = [System.IO.Path]::GetFullPath($OverridePath) } catch { $script:CustomTargetPath = $OverridePath }
         $k = $FilterTarget
+        $extra = @()
         if ($k -eq 'all') {
             $leaf = [System.IO.Path]::GetFileName($OverridePath)
             if ($leaf -like '*.js') { $k = 'ide' }
             elseif ($leaf -like 'language_server*') { $k = 'manager' }
-            elseif ($OverridePath -match '(?i)[\\/]\.gemini[\\/]') { $k = 'extension' }
-            else { $k = 'cli' }
+            elseif ($OverridePath -match '(?i)[\\/]\.gemini[\\/]') { $k = 'extension'; $extra = @('cli') }
+            else { $k = 'cli'; $extra = @('extension') }
         }
-        Add-Target $k $OverridePath
+        Add-Target $k $OverridePath $extra
         return $results.ToArray()
     }
 
     $roots = @(Get-AntigravitySearchRoots)
 
     if ($FilterTarget -in @('all', 'cli')) {
-        foreach ($cmdName in @('agy.exe', 'antigravity.exe')) {
-            $cmd = Get-Command $cmdName -ErrorAction SilentlyContinue
-            if ($null -ne $cmd -and $cmd.Source) { Add-Target 'cli' $cmd.Source }
-        }
+        $cliExtra = if ($FilterTarget -eq 'all') { @('extension') } else { @() }
+        $cmd = Get-Command 'agy.exe' -ErrorAction SilentlyContinue
+        if ($null -ne $cmd -and $cmd.Source) { Add-Target 'cli' $cmd.Source $cliExtra }
         foreach ($r in $roots) {
             foreach ($pat in @('agy\bin\agy.exe', 'agy\*\bin\agy.exe', 'agy*\agy.exe')) {
                 foreach ($f in (Get-ChildItem -Path (Join-Path $r $pat) -File -ErrorAction SilentlyContinue)) {
-                    Add-Target 'cli' $f.FullName
+                    Add-Target 'cli' $f.FullName $cliExtra
                 }
             }
         }
     }
 
     if ($FilterTarget -in @('all', 'extension')) {
-        Add-Target 'extension' (Join-Path $env:USERPROFILE '.gemini\bin\agy.exe')
+        $extExtra = if ($FilterTarget -eq 'all') { @('cli') } else { @() }
+        Add-Target 'extension' (Join-Path $env:USERPROFILE '.gemini\bin\agy.exe') $extExtra
     }
 
     if ($FilterTarget -in @('all', 'manager')) {
@@ -495,6 +749,7 @@ function Find-AntigravityTargets([string]$FilterTarget = 'all', [string]$Overrid
 
 function Clear-IdeJsCache {
     $bases = @(
+        (Join-Path $env:APPDATA 'Antigravity'),
         (Join-Path $env:APPDATA 'Antigravity IDE'),
         (Join-Path $env:USERPROFILE 'scoop\persist\antigravity-ide\data\user-data')
     )
@@ -549,17 +804,93 @@ function Load-SignatureRules([string]$Path) {
     return @($json.rules | Where-Object { $_.enabled -eq $true })
 }
 
-function Invoke-HelperAction([string]$Act, [string]$Tgt, [string]$Override) {
-    if ($Act -eq 'close') {
-        [void](Stop-AntigravityProcesses)
-        return
+function Invoke-TargetScan($TargetObj, $AllRules) {
+    $kinds = if ($TargetObj.Kinds -and @($TargetObj.Kinds).Count -gt 0) { @($TargetObj.Kinds) } else { @($TargetObj.Kind) }
+    $jsRules = New-Object System.Collections.Generic.List[object]
+    $peRules = New-Object System.Collections.Generic.List[object]
+    foreach ($r in $AllRules) {
+        if ($kinds -contains $r.target) {
+            if ($r.type -eq 'js_regex') { $jsRules.Add($r) } else { $peRules.Add($r) }
+        }
     }
 
+    $scanByRuleId = @{}
+    if ($peRules.Count -gt 0) {
+        $fArr = New-Object string[] $peRules.Count
+        $rArr = New-Object string[] $peRules.Count
+        $aArr = New-Object string[] $peRules.Count
+        for ($i = 0; $i -lt $peRules.Count; $i++) {
+            $fArr[$i] = [string]$peRules[$i].find
+            $rArr[$i] = [string]$peRules[$i].replace
+            $aArr[$i] = [string]$peRules[$i].arch
+        }
+        $batchRes = [KotekAgyPeScanner]::ScanBatch($TargetObj.Path, $fArr, $rArr, $aArr)
+        for ($i = 0; $i -lt $peRules.Count; $i++) {
+            $scanByRuleId[$peRules[$i].id] = [PSCustomObject]@{
+                Rule   = $peRules[$i]
+                Status = $batchRes[$i].Status
+                Offset = $batchRes[$i].Offset
+                Error  = $batchRes[$i].Error
+            }
+        }
+    }
+    foreach ($jr in $jsRules) {
+        $jst = Invoke-JsRegexPatch $TargetObj.Path $TargetObj.Backup $jr $true $false
+        $jErr = ''
+        if ($jst -like 'error:*') { $jErr = $jst.Substring(7); $jst = 'error' }
+        $scanByRuleId[$jr.id] = [PSCustomObject]@{
+            Rule   = $jr
+            Status = $jst
+            Offset = -1
+            Error  = $jErr
+        }
+    }
+
+    $groups = New-Object System.Collections.Generic.List[object]
+    foreach ($k in $kinds) {
+        $kRules = @($AllRules | Where-Object { $_.target -eq $k })
+        if ($kRules.Count -eq 0) { continue }
+        $patched = $null; $ready = $null; $ambig = $null; $arch = $null; $err = ''
+        foreach ($kr in $kRules) {
+            $sr = $scanByRuleId[$kr.id]
+            if ($null -eq $sr) { continue }
+            if ($sr.Status -eq 'error') {
+                if (-not $err) { $err = $sr.Error }
+            } elseif ($sr.Status -eq 'already_patched') {
+                $patched = $sr; break
+            } elseif ($sr.Status -eq 'ready' -and $null -eq $ready) {
+                $ready = $sr
+            } elseif ($sr.Status -eq 'ambiguous' -and $null -eq $ambig) {
+                $ambig = $sr
+            } elseif ($sr.Status -eq 'arch_mismatch' -and $null -eq $arch) {
+                $arch = $sr
+            }
+        }
+        $groups.Add([PSCustomObject]@{
+            Kind    = $k
+            Patched = $patched
+            Ready   = $ready
+            Ambig   = $ambig
+            Arch    = $arch
+            Error   = $err
+        })
+    }
+    return $groups.ToArray()
+}
+
+function Invoke-HelperAction([string]$Act, [string]$Tgt, [string]$Override) {
+    if ($Act -eq 'close') {
+        return [bool](Stop-AntigravityProcesses)
+    }
+
+    if ($Act -in @('status','patch') -and $Tgt -in @('all','manager') -and -not $Override -and $script:HasSignIn) {
+        Write-AgSignInResult (Get-AgLastSignIn)
+    }
     $targets = @(Find-AntigravityTargets $Tgt $Override)
     if ($targets.Count -eq 0) {
         Write-Warn "Установленные компоненты Google Antigravity не найдены автоматически."
         Write-Info "Можно указать путь вручную: .\antigravity_helper.ps1 -Action $Act -Target cli -CustomPath 'C:\path\to\agy.exe'"
-        return
+        return ($Act -eq 'status')
     }
 
     if ($Act -in @('patch', 'restore')) {
@@ -571,7 +902,7 @@ function Invoke-HelperAction([string]$Act, [string]$Tgt, [string]$Override) {
         }
         if ($running.Count -gt 0) {
             Write-Err "Закрой все процессы Antigravity перед операцией: $($running -join ', ')"
-            return
+            return $false
         }
     }
 
@@ -580,20 +911,16 @@ function Invoke-HelperAction([string]$Act, [string]$Tgt, [string]$Override) {
         try { $restoreRules = @(Load-SignatureRules $SignaturesPath) } catch {}
         $restored = 0
         $skippedStale = 0
+        $restoreErrs = 0
         foreach ($t in $targets) {
-            if (-not $t.HasBak) { continue }
-            $tRules = @($restoreRules | Where-Object { $_.target -eq $t.Kind })
-            if ($tRules.Count -gt 0) {
+            if (-not (Test-Path -LiteralPath $t.Backup -PathType Leaf)) { continue }
+            $groups = @(Invoke-TargetScan $t $restoreRules)
+            if ($groups.Count -gt 0) {
                 $isPatchedNow = $false
                 $isReadyNow   = $false
-                foreach ($rr in $tRules) {
-                    $chkSt = if ($rr.type -eq 'js_regex') {
-                        Invoke-JsRegexPatch $t.Path $t.Backup $rr $true $false
-                    } else {
-                        ([KotekAgyPeScanner]::InspectOrPatch($t.Path, $t.Backup, $rr.find, $rr.replace, $rr.arch, $true, $false)).Status
-                    }
-                    if ($chkSt -eq 'already_patched') { $isPatchedNow = $true }
-                    elseif ($chkSt -eq 'ready') { $isReadyNow = $true }
+                foreach ($g in $groups) {
+                    if ($null -ne $g.Patched) { $isPatchedNow = $true }
+                    if ($null -ne $g.Ready)   { $isReadyNow   = $true }
                 }
                 if (-not $isPatchedNow) {
                     $skippedStale++
@@ -606,100 +933,124 @@ function Invoke-HelperAction([string]$Act, [string]$Tgt, [string]$Override) {
                     continue
                 }
             }
-            $bakHash = [KotekAgyPeScanner]::Sha256($t.Backup)
-            Copy-Item -LiteralPath $t.Backup -Destination $t.Path -Force
-            if ([KotekAgyPeScanner]::Sha256($t.Path) -eq $bakHash) {
-                Remove-Item -LiteralPath $t.Backup -Force
-                if ($t.Kind -eq 'ide') { Clear-IdeJsCache }
-                Write-Ok "Восстановлен [$($t.Kind)]: $($t.Path)"
-                $restored++
-            } else {
-                Write-Err "Хэш не совпал после восстановления: $($t.Path)"
+            try {
+                $bakHash = [KotekAgyPeScanner]::Sha256($t.Backup)
+                Copy-Item -LiteralPath $t.Backup -Destination $t.Path -Force
+                if ([KotekAgyPeScanner]::Sha256($t.Path) -eq $bakHash) {
+                    Remove-Item -LiteralPath $t.Backup -Force
+                    if ($t.Kind -eq 'ide') { Clear-IdeJsCache }
+                    Write-Ok "Восстановлен [$($t.Kind)]: $($t.Path)"
+                    $restored++
+                } else {
+                    Write-Err "Хэш не совпал после восстановления: $($t.Path)"
+                    $restoreErrs++
+                }
+            } catch {
+                Write-Err "Ошибка восстановления [$($t.Kind)] $($t.Path): $($_.Exception.Message)"
+                $restoreErrs++
             }
         }
-        if ($restored -eq 0 -and $skippedStale -eq 0) { Write-Info "Бэкапы *.agybak не найдены — все файлы оригинальные." }
-        return
+        if ($restored -eq 0 -and $skippedStale -eq 0 -and $restoreErrs -eq 0) { Write-Info "Бэкапы *.agybak не найдены — все файлы оригинальные." }
+        return ($restoreErrs -eq 0)
     }
 
     $rules = @(Load-SignatureRules $SignaturesPath)
     if ($rules.Count -eq 0) {
         Write-Warn "В signatures.json нет активных правил."
-        return
+        return $false
     }
 
     $dry = ($Act -eq 'status')
+    $hadErrors = $false
     foreach ($t in $targets) {
-        $kindRules = @($rules | Where-Object { $_.target -eq $t.Kind })
-        if ($kindRules.Count -eq 0) {
+        $groups = @(Invoke-TargetScan $t $rules)
+        if ($groups.Count -eq 0) {
             Write-Info "[$($t.Kind)] $($t.Path) — нет правил в signatures.json"
             continue
         }
 
-        $patchedRule = $null; $patchedOff = ''
-        $readyRule   = $null; $readyOff   = ''
-        $ambigRule   = $null
-        $archRule    = $null
+        $patchedList = New-Object System.Collections.Generic.List[object]
+        $readyList   = New-Object System.Collections.Generic.List[object]
+        $ambigList   = New-Object System.Collections.Generic.List[object]
+        $archList    = New-Object System.Collections.Generic.List[object]
         $errMsg      = ''
 
-        foreach ($r in $kindRules) {
-            $st = ''
-            $offStr = ''
-            if ($r.type -eq 'js_regex') {
-                $st = Invoke-JsRegexPatch $t.Path $t.Backup $r $true $false
-                if ($st -like 'error:*') {
-                    if (-not $errMsg) { $errMsg = $st.Substring(7) }
-                    continue
-                }
-            } else {
-                $res = [KotekAgyPeScanner]::InspectOrPatch($t.Path, $t.Backup, $r.find, $r.replace, $r.arch, $true, $false)
-                $st = $res.Status
-                $offStr = if ($res.Offset -ge 0) { (' @ 0x{0:X}' -f $res.Offset) } else { '' }
-                if ($st -eq 'error') {
-                    if (-not $errMsg) { $errMsg = $res.Error }
-                    continue
-                }
-            }
-
-            if ($st -eq 'already_patched') {
-                $patchedRule = $r; $patchedOff = $offStr
-                break
-            } elseif ($st -eq 'ready' -and $null -eq $readyRule) {
-                $readyRule = $r; $readyOff = $offStr
-            } elseif ($st -eq 'ambiguous' -and $null -eq $ambigRule) {
-                $ambigRule = $r
-            } elseif ($st -eq 'arch_mismatch' -and $null -eq $archRule) {
-                $archRule = $r
-            }
+        foreach ($g in $groups) {
+            if ($g.Error -and -not $errMsg) { $errMsg = $g.Error }
+            if ($null -ne $g.Patched)     { $patchedList.Add($g.Patched) }
+            elseif ($null -ne $g.Ready)   { $readyList.Add($g.Ready) }
+            elseif ($null -ne $g.Ambig)   { $ambigList.Add($g.Ambig) }
+            elseif ($null -ne $g.Arch)    { $archList.Add($g.Arch) }
         }
 
-        if ($null -ne $patchedRule) {
-            Write-Ok "[$($t.Kind)] $($t.Path) — уже пропатчен ($($patchedRule.id)$patchedOff)"
+        $fmtItems = {
+            param($List)
+            $parts = New-Object System.Collections.Generic.List[string]
+            foreach ($it in $List) {
+                $offS = if ($it.Offset -ge 0) { (' @ 0x{0:X}' -f $it.Offset) } else { '' }
+                $parts.Add("$($it.Rule.id)$offS")
+            }
+            return ($parts -join ', ')
+        }
+
+        if ($readyList.Count -eq 0 -and $patchedList.Count -gt 0) {
+            $desc = & $fmtItems $patchedList
+            Write-Ok "[$($t.Kind)] $($t.Path) — уже пропатчен ($desc)"
             continue
         }
 
-        if ($null -ne $readyRule) {
+        if ($readyList.Count -gt 0) {
+            $descReady = & $fmtItems $readyList
             if ($dry) {
-                Write-Info "[$($t.Kind)] $($t.Path) — готов к патчу ($($readyRule.id)$readyOff)"
+                $extraDone = if ($patchedList.Count -gt 0) { '; уже: ' + (& $fmtItems $patchedList) } else { '' }
+                Write-Info "[$($t.Kind)] $($t.Path) — готов к патчу ($descReady$extraDone)"
                 continue
             }
-            if ($readyRule.type -eq 'js_regex') {
-                $pst = Invoke-JsRegexPatch $t.Path $t.Backup $readyRule $false $true
-                if ($pst -like 'error:*') {
-                    Write-Err "[$($t.Kind)] $($t.Path) — $($pst.Substring(7))"
-                } elseif ($pst -eq 'patched') {
-                    Write-Ok "[$($t.Kind)] $($t.Path) — пропатчен ($($readyRule.id)), бэкап .agybak создан"
-                } else {
-                    Write-Warn "[$($t.Kind)] $($t.Path) — статус: $pst"
+
+            $hasExistingBak = Test-Path -LiteralPath $t.Backup -PathType Leaf
+            # Never overwrite an existing clean .agybak if at least one gate on this binary is already patched!
+            $needBackup = ($patchedList.Count -eq 0) -or (-not $hasExistingBak)
+
+            $jsReady = @($readyList | Where-Object { $_.Rule.type -eq 'js_regex' })
+            $peReady = @($readyList | Where-Object { $_.Rule.type -ne 'js_regex' })
+
+            if ($jsReady.Count -gt 0) {
+                $firstJs = $true
+                $jsOk = $true
+                foreach ($jr in $jsReady) {
+                    $pst = Invoke-JsRegexPatch $t.Path $t.Backup $jr.Rule $false ($needBackup -and $firstJs)
+                    $firstJs = $false
+                    if ($pst -like 'error:*') {
+                        Write-Err "[$($t.Kind)] $($t.Path) — $($pst.Substring(7))"
+                        $jsOk = $false; $hadErrors = $true; break
+                    } elseif ($pst -ne 'patched') {
+                        Write-Warn "[$($t.Kind)] $($t.Path) — статус: $pst"
+                        $jsOk = $false; $hadErrors = $true; break
+                    }
                 }
-            } else {
-                $pres = [KotekAgyPeScanner]::InspectOrPatch($t.Path, $t.Backup, $readyRule.find, $readyRule.replace, $readyRule.arch, $false, $true)
-                $pOff = if ($pres.Offset -ge 0) { (' @ 0x{0:X}' -f $pres.Offset) } else { '' }
+                if ($jsOk) {
+                    $bakNote = if ($needBackup) { ', бэкап .agybak создан' } else { ', сохранён исходный .agybak' }
+                    Write-Ok "[$($t.Kind)] $($t.Path) — пропатчен ($descReady)$bakNote"
+                }
+            } elseif ($peReady.Count -gt 0) {
+                $oArr = New-Object int[] $peReady.Count
+                $fArr = New-Object string[] $peReady.Count
+                $rArr = New-Object string[] $peReady.Count
+                for ($i = 0; $i -lt $peReady.Count; $i++) {
+                    $oArr[$i] = [int]$peReady[$i].Offset
+                    $fArr[$i] = [string]$peReady[$i].Rule.find
+                    $rArr[$i] = [string]$peReady[$i].Rule.replace
+                }
+                $pres = [KotekAgyPeScanner]::ApplyPatches($t.Path, $t.Backup, $oArr, $fArr, $rArr, $needBackup)
                 if ($pres.Status -eq 'error') {
                     Write-Err "[$($t.Kind)] $($t.Path) — $($pres.Error)"
+                    $hadErrors = $true
                 } elseif ($pres.Status -eq 'patched') {
-                    Write-Ok "[$($t.Kind)] $($t.Path) — пропатчен ($($readyRule.id)$pOff), бэкап .agybak создан"
+                    $bakNote = if ($needBackup) { ', бэкап .agybak создан' } else { ', сохранён исходный .agybak' }
+                    Write-Ok "[$($t.Kind)] $($t.Path) — пропатчен ($descReady)$bakNote"
                 } else {
                     Write-Warn "[$($t.Kind)] $($t.Path) — статус: $($pres.Status)"
+                    $hadErrors = $true
                 }
             }
             continue
@@ -707,40 +1058,61 @@ function Invoke-HelperAction([string]$Act, [string]$Tgt, [string]$Override) {
 
         if ($errMsg) {
             Write-Err "[$($t.Kind)] $($t.Path) — $errMsg"
-        } elseif ($null -ne $ambigRule) {
-            Write-Warn "[$($t.Kind)] $($t.Path) — неоднозначная сигнатура ($($ambigRule.id)), пропущено"
-        } elseif ($null -ne $archRule) {
-            Write-Warn "[$($t.Kind)] $($t.Path) — другая архитектура (нужна $($archRule.arch))"
+            $hadErrors = $true
+        } elseif ($ambigList.Count -gt 0) {
+            Write-Warn "[$($t.Kind)] $($t.Path) — неоднозначная сигнатура ($($ambigList[0].Rule.id)), пропущено"
+            if (-not $dry) { $hadErrors = $true }
+        } elseif ($archList.Count -gt 0) {
+            Write-Warn "[$($t.Kind)] $($t.Path) — другая архитектура (нужна $($archList[0].Rule.arch))"
+            if (-not $dry) { $hadErrors = $true }
         } else {
             Write-Warn "[$($t.Kind)] $($t.Path) — сигнатура не найдена (вероятно, вышел новый билд Antigravity)"
+            if (-not $dry) { $hadErrors = $true }
         }
     }
+    return (-not $hadErrors)
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    if ($Action -notin @('close', 'restore')) {
+    if ($Action -eq 'patch') {
         Sync-RemoteSignatures $SignaturesUrl $SignaturesPath
     }
 
     if ($Action -eq 'menu') {
         while ($true) {
             Write-Host ""
-            Write-Host "=== Kotek Antigravity Helper (v0.3.1) ===" -ForegroundColor Cyan
+            Write-Host "=== Kotek Antigravity Helper (v$script:HelperVersion) ===" -ForegroundColor Cyan
             Write-Host "1. Проверить статус установленных клиентов Antigravity"
             Write-Host "2. Применить патч (с бэкапом *.agybak)"
             Write-Host "3. Откатить всё из *.agybak"
+            Write-Host "4. Проверить последний вход в Antigravity App"
+            Write-Host "5. Войти через Google CLI (при первой загрузке 287 МБ)"
+            Write-Host "6. Проверить страну аккаунта в браузере"
+            Write-Host "7. Открыть Antigravity Web"
             Write-Host "0. Выход"
             $choice = Read-Host "Выбери действие"
             switch ($choice.Trim()) {
-                '1' { Invoke-HelperAction 'status'  $Target $CustomPath }
-                '2' { Invoke-HelperAction 'patch'   $Target $CustomPath }
-                '3' { Invoke-HelperAction 'restore' $Target $CustomPath }
+                '1' { [void](Invoke-HelperAction 'status'  $Target $CustomPath) }
+                '2' { Sync-RemoteSignatures $SignaturesUrl $SignaturesPath; [void](Invoke-HelperAction 'patch' $Target $CustomPath) }
+                '3' { [void](Invoke-HelperAction 'restore' $Target $CustomPath) }
+                '4' {
+                    if (-not $script:HasSignIn) { Write-Err 'Файл antigravity_signin.ps1 не найден.' }
+                    else { Write-AgSignInResult (Get-AgLastSignIn) }
+                }
+                '5' {
+                    if (-not $script:HasSignIn) { Write-Err 'Файл antigravity_signin.ps1 не найден.' }
+                    elseif ($Offline) { Write-Warn 'Для входа нужен интернет.' }
+                    else { try { [void](Invoke-AgGoogleSignIn) } catch { Write-Err $_.Exception.Message } }
+                }
+                '6' { Start-Process 'https://policies.google.com/terms' }
+                '7' { Start-Process 'https://antigravity.google.com/' }
                 '0' { break }
                 default { Write-Warn "Неизвестный пункт: $choice" }
             }
             if ($choice.Trim() -eq '0') { break }
         }
     } else {
-        Invoke-HelperAction $Action $Target $CustomPath
+        $okAct = Invoke-HelperAction $Action $Target $CustomPath
+        if (-not $okAct) { exit 1 }
     }
 }

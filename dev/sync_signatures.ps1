@@ -41,9 +41,23 @@ function Try-ExtractGateX64([string]$Source, [string]$GateName) {
     $openIdx = $Source.IndexOf('(', $start)
     $depth = 0
     $endIdx = -1
+    $quoteChar = [char]0
+    $inComment = $false
     for ($i = $openIdx; $i -lt $Source.Length; $i++) {
-        if ($Source[$i] -eq '(') { $depth++ }
-        elseif ($Source[$i] -eq ')') {
+        $ch = $Source[$i]
+        if ($inComment) {
+            if ($ch -eq "`n") { $inComment = $false }
+            continue
+        }
+        if ($quoteChar -ne [char]0) {
+            if ($ch -eq '\' -and ($i + 1) -lt $Source.Length) { $i++; continue }
+            if ($ch -eq $quoteChar) { $quoteChar = [char]0 }
+            continue
+        }
+        if ($ch -eq '#') { $inComment = $true; continue }
+        if ($ch -eq '"' -or $ch -eq "'") { $quoteChar = $ch; continue }
+        if ($ch -eq '(') { $depth++ }
+        elseif ($ch -eq ')') {
             $depth--
             if ($depth -eq 0) { $endIdx = $i; break }
         }
@@ -52,11 +66,31 @@ function Try-ExtractGateX64([string]$Source, [string]$GateName) {
     $inner = $Source.Substring($openIdx + 1, $endIdx - $openIdx - 1)
     $args = New-Object System.Collections.Generic.List[string]
     $cur = New-Object System.Text.StringBuilder
-    $inQ = $false
+    $quoteChar = [char]0
+    $inComment = $false
     for ($i = 0; $i -lt $inner.Length; $i++) {
         $ch = $inner[$i]
-        if ($ch -eq '"') { $inQ = -not $inQ }
-        if ($ch -eq ',' -and -not $inQ) {
+        if ($inComment) {
+            if ($ch -eq "`n") { $inComment = $false }
+            continue
+        }
+        if ($quoteChar -ne [char]0) {
+            [void]$cur.Append($ch)
+            if ($ch -eq '\' -and ($i + 1) -lt $inner.Length) {
+                $i++
+                [void]$cur.Append($inner[$i])
+                continue
+            }
+            if ($ch -eq $quoteChar) { $quoteChar = [char]0 }
+            continue
+        }
+        if ($ch -eq '#') { $inComment = $true; continue }
+        if ($ch -eq '"' -or $ch -eq "'") {
+            $quoteChar = $ch
+            [void]$cur.Append($ch)
+            continue
+        }
+        if ($ch -eq ',') {
             $args.Add($cur.ToString().Trim())
             [void]$cur.Clear()
         } else {
@@ -94,18 +128,32 @@ function Normalize-AuthValidatorStackDisp([string]$Hex) {
     return [regex]::Replace($Hex, '(?i)\b48 8B 54 24 (?:70|78) 48 89 50 60\b', '48 8B 54 24 ?? 48 89 50 60')
 }
 
-if (-not [string]::IsNullOrWhiteSpace($LocalManagerPy) -and (Test-Path -LiteralPath $LocalManagerPy)) {
+if (-not [string]::IsNullOrWhiteSpace($LocalManagerPy)) {
+    if (-not (Test-Path -LiteralPath $LocalManagerPy -PathType Leaf)) { throw 'Локальный manager.py не найден.' }
     Write-Host "[*] Читаю локальный файл: $LocalManagerPy" -ForegroundColor Cyan
     $src = [System.IO.File]::ReadAllText($LocalManagerPy, [System.Text.Encoding]::UTF8)
 } else {
     Write-Host "[*] Скачиваю свежий manager.py из QNIX-Dev/eligibility-antigravity-patcher..." -ForegroundColor Cyan
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $wc = New-Object System.Net.WebClient
-    $wc.Encoding = [System.Text.Encoding]::UTF8
-    $wc.Headers.Add('User-Agent', 'KotekSigSync/1.0')
-    $src = $wc.DownloadString($UpstreamUrl)
+    $req = [System.Net.HttpWebRequest]::Create($UpstreamUrl)
+    $req.UserAgent = 'KotekSigSync/1.1'
+    $req.Timeout = 10000
+    $req.ReadWriteTimeout = 10000
+    $resp = $null
+    $sr = $null
+    try {
+        $resp = $req.GetResponse()
+        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        $src = $sr.ReadToEnd()
+    } finally {
+        if ($null -ne $sr) { try { $sr.Dispose() } catch {} }
+        if ($null -ne $resp) { try { $resp.Close() } catch {} }
+    }
 }
 
+if ($src -match '(?m)^\s*(?:CLI|MANAGER)_GATE_X64\s*=\s*GoGate\s*\(') {
+    throw 'QNIX-Dev перешёл на GoGate. Эти правила нельзя представить в signatures.json версии 2. Локальный файл сохранён без изменений.'
+}
 $cli    = Extract-GateX64 $src 'CLI_GATE_X64'
 $mgr    = Extract-GateX64 $src 'MANAGER_GATE_X64'
 $mgr240 = Try-ExtractGateX64 $src 'MANAGER_GATE_X64_240'
@@ -154,6 +202,18 @@ $cli1529Rep  = '48 85 C9 0F 84 ?? ?? ?? ?? 48 85 C9 90 0F 85 ?? ?? ?? ?? 48 89 C
 $cli1528Find = '48 85 C9 0F 84 ?? ?? ?? ?? 80 79 08 00 0F 85 ?? ?? ?? ?? 48 89 C8 E8 ?? ?? ?? ?? 48 8B 0C 24 48 89 8C 24 98 00 00 00 48 8B 4C 24 08 48 89 4C 24 58'
 $cli1528Rep  = '48 85 C9 0F 84 ?? ?? ?? ?? 48 85 C9 90 0F 85 ?? ?? ?? ?? 48 89 C8 E8 ?? ?? ?? ?? 48 8B 0C 24 48 89 8C 24 98 00 00 00 48 8B 4C 24 08 48 89 4C 24 58'
 
+if ($cli.Find -ne $cli1529Find -and $cli.Find -ne $cli1528Find) {
+    $rulesList.Add([ordered]@{
+        id      = 'cli-eligibility-x64-latest'
+        target  = 'cli'
+        type    = 'pe_hex'
+        arch    = 'x64'
+        enabled = $true
+        desc    = 'CLI eligibility screen off (x64, upstream latest)'
+        find    = $cli.Find
+        replace = $cli.Replace
+    })
+}
 $rulesList.Add([ordered]@{
     id      = 'cli-eligibility-x64-1529'
     target  = 'cli'
@@ -161,8 +221,8 @@ $rulesList.Add([ordered]@{
     arch    = 'x64'
     enabled = $true
     desc    = 'CLI eligibility screen off (x64, 1.5.29/1.5.30+)'
-    find    = $(if ($cli.Find -ne $cli1528Find) { $cli.Find } else { $cli1529Find })
-    replace = $(if ($cli.Find -ne $cli1528Find) { $cli.Replace } else { $cli1529Rep })
+    find    = $cli1529Find
+    replace = $cli1529Rep
 })
 $rulesList.Add([ordered]@{
     id      = 'cli-eligibility-x64-1528'
@@ -243,7 +303,7 @@ $newObj = [ordered]@{
     rules          = $rulesList.ToArray()
 }
 
-$jsonOut = ($newObj | ConvertTo-Json -Depth 6) + "`r`n"
+$jsonOut = (($newObj | ConvertTo-Json -Depth 6) -replace '\r?\n', "`r`n") + "`r`n"
 [System.IO.File]::WriteAllText($SigPath, $jsonOut, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "[OK] signatures.json обновлён ($SigPath)" -ForegroundColor Green
 
@@ -256,8 +316,11 @@ if (Get-Command git -ErrorAction SilentlyContinue) {
             $ans = Read-Host "Закоммитить и запушить обновлённый signatures.json в GitHub? (y/N)"
             if ($ans.Trim().ToLowerInvariant() -eq 'y') {
                 & git add signatures.json
+                if ($LASTEXITCODE -ne 0) { throw 'git add завершился с ошибкой.' }
                 & git commit -m "chore: sync Antigravity signatures ($(Get-Date -Format 'yyyy-MM-dd'))"
+                if ($LASTEXITCODE -ne 0) { throw 'git commit завершился с ошибкой.' }
                 & git push
+                if ($LASTEXITCODE -ne 0) { throw 'git push завершился с ошибкой.' }
                 Write-Host "[OK] Изменения отправлены на GitHub!" -ForegroundColor Green
             }
         }

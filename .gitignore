@@ -1,4 +1,8 @@
-# Локальные релизные архивы и временные файлы
-*.zip
+/runtime/
+/kotek-transport/
+launch_patched.vbs
 *.agybak
+*.tmp_*
+*.zip
 *.log
+

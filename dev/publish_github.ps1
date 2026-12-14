@@ -59,8 +59,21 @@ try {
     }
     $sigPath = Join-Path $Root 'signatures.json'
     if (Test-Path -LiteralPath $sigPath) {
-        try { $null = (Get-Content -LiteralPath $sigPath -Raw -Encoding UTF8 | ConvertFrom-Json) }
-        catch { $parseErrs++; Write-Host "  [FAIL] Невалидный signatures.json: $($_.Exception.Message)" -ForegroundColor Red }
+        try {
+            $sigObj = (Get-Content -LiteralPath $sigPath -Raw -Encoding UTF8 | ConvertFrom-Json)
+            if ($null -eq $sigObj -or [int]$sigObj.schema_version -ne 2 -or @($sigObj.rules).Count -eq 0) {
+                throw 'schema_version != 2 или пустой список правил'
+            }
+            foreach ($sr in @($sigObj.rules | Where-Object { $_.enabled -eq $true })) {
+                if ($sr.type -ne 'js_regex') {
+                    $ft = @(([string]$sr.find).Trim() -split '\s+')
+                    $rt = @(([string]$sr.replace).Trim() -split '\s+')
+                    if ($ft.Count -eq 0 -or $ft.Count -ne $rt.Count) {
+                        throw "Несовпадение длины find/replace в правиле $($sr.id)"
+                    }
+                }
+            }
+        } catch { $parseErrs++; Write-Host "  [FAIL] Невалидный signatures.json: $($_.Exception.Message)" -ForegroundColor Red }
     }
     if ($parseErrs -gt 0) {
         Write-Host '  [!] Исправь ошибки перед публикацией.' -ForegroundColor Red
@@ -123,7 +136,18 @@ try {
         $pullAns = Read-Host '  Подтянуть историю с GitHub (--allow-unrelated-histories) и повторить push? [Д/н]'
         if ([string]::IsNullOrWhiteSpace($pullAns) -or $pullAns -notmatch '^[nNнН]') {
             & git pull origin main --allow-unrelated-histories --no-edit
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host '  [X] Ошибка git pull — публикация остановлена.' -ForegroundColor Red
+                exit 1
+            }
             & git push -u origin main
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host '  [X] Повторный git push не прошёл — публикация остановлена.' -ForegroundColor Red
+                exit 1
+            }
+        } else {
+            Write-Host '  [X] Push отменён — релиз не создан.' -ForegroundColor Red
+            exit 1
         }
     }
 

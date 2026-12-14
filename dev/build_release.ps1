@@ -13,15 +13,27 @@ $Stage = Join-Path $env:TEMP ("kotek_agy_stage_" + [Guid]::NewGuid().ToString('N
 New-Item -ItemType Directory -Path $Stage -Force | Out-Null
 
 try {
-    foreach ($f in @('!_START_ANTIGRAVITY_HELPER.bat', 'antigravity_helper.ps1', 'signatures.json', 'version.txt', 'README.md', 'LICENSE')) {
+    foreach ($f in @('!_START_ANTIGRAVITY_HELPER.bat', 'antigravity_helper.ps1', 'antigravity_signin.ps1', 'signatures.json', 'version.txt', 'README.md', 'LICENSE')) {
         $src = Join-Path $Root $f
-        if (Test-Path -LiteralPath $src -PathType Leaf) {
-            Copy-Item -LiteralPath $src -Destination (Join-Path $Stage $f) -Force
-        }
+        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "Для сборки нужен файл $f" }
+        Copy-Item -LiteralPath $src -Destination (Join-Path $Stage $f) -Force
     }
     if (Test-Path -LiteralPath $OutZip) { Remove-Item -LiteralPath $OutZip -Force }
-    Compress-Archive -Path (Join-Path $Stage '*') -DestinationPath $OutZip -CompressionLevel Optimal
+    $stageFiles = @(Get-ChildItem -LiteralPath $Stage -Force | ForEach-Object { $_.FullName })
+    if ($OutZip -match '[\[\]\*\?]') {
+        $tmpZip = Join-Path $env:TEMP ("kotek_agy_out_" + [Guid]::NewGuid().ToString('N').Substring(0,6) + '.zip')
+        try {
+            Compress-Archive -LiteralPath $stageFiles -DestinationPath $tmpZip -CompressionLevel Optimal
+            Move-Item -LiteralPath $tmpZip -Destination $OutZip -Force
+        } finally {
+            if (Test-Path -LiteralPath $tmpZip) { Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue }
+        }
+    } else {
+        Compress-Archive -LiteralPath $stageFiles -DestinationPath $OutZip -CompressionLevel Optimal
+    }
+    $hash = (Get-FileHash -LiteralPath $OutZip -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "[OK] Релизный архив собран: $OutZip" -ForegroundColor Green
+    Write-Host "     SHA-256: $hash" -ForegroundColor Cyan
 } finally {
     Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue
 }
