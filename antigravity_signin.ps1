@@ -1,5 +1,389 @@
 ﻿#Requires -Version 5.1
-# No raw log lines, browser URLs or CLI output may reach the launcher's log.
+# No raw log lines, browser URLs, credentials or CLI output may reach the launcher's log.
+
+if (-not ('KotekAgyCredStore' -as [type])) {
+    $credCs = @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+
+public static class KotekAgyCredStore
+{
+    private const uint CRED_TYPE_GENERIC = 1;
+    private const uint CRED_PERSIST_LOCAL_MACHINE = 2;
+    private static readonly byte[] MagicV1 = Encoding.ASCII.GetBytes("KAGYSESS1");
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct CREDENTIAL
+    {
+        public uint Flags;
+        public uint Type;
+        public string TargetName;
+        public string Comment;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+        public uint CredentialBlobSize;
+        public IntPtr CredentialBlob;
+        public uint Persist;
+        public uint AttributeCount;
+        public IntPtr Attributes;
+        public string TargetAlias;
+        public string UserName;
+    }
+
+    [DllImport("advapi32.dll", EntryPoint = "CredReadW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CredRead(string target, uint type, uint flags, out IntPtr credentialPtr);
+
+    [DllImport("advapi32.dll", EntryPoint = "CredWriteW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CredWrite(ref CREDENTIAL userCredential, uint flags);
+
+    [DllImport("advapi32.dll", EntryPoint = "CredDeleteW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CredDelete(string target, uint type, uint flags);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern void CredFree(IntPtr buffer);
+
+    public static byte[] ReadGeneric(string target)
+    {
+        IntPtr ptr;
+        if (!CredRead(target, CRED_TYPE_GENERIC, 0, out ptr))
+        {
+            return null;
+        }
+        try
+        {
+            CREDENTIAL cred = (CREDENTIAL)Marshal.PtrToStructure(ptr, typeof(CREDENTIAL));
+            if (cred.CredentialBlobSize == 0 || cred.CredentialBlob == IntPtr.Zero)
+            {
+                return new byte[0];
+            }
+            byte[] data = new byte[cred.CredentialBlobSize];
+            Marshal.Copy(cred.CredentialBlob, data, 0, (int)cred.CredentialBlobSize);
+            return data;
+        }
+        finally
+        {
+            CredFree(ptr);
+        }
+    }
+
+    public static bool ExistsGeneric(string target)
+    {
+        byte[] data = ReadGeneric(target);
+        return data != null && data.Length > 0;
+    }
+
+    public static void WriteGeneric(string target, string userName, byte[] blob)
+    {
+        if (blob == null || blob.Length == 0)
+        {
+            throw new ArgumentException("Credential payload is empty");
+        }
+        IntPtr mem = Marshal.AllocHGlobal(blob.Length);
+        try
+        {
+            Marshal.Copy(blob, 0, mem, blob.Length);
+            CREDENTIAL cred = new CREDENTIAL();
+            cred.Type = CRED_TYPE_GENERIC;
+            cred.TargetName = target;
+            cred.UserName = userName;
+            cred.CredentialBlobSize = (uint)blob.Length;
+            cred.CredentialBlob = mem;
+            cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
+            if (!CredWrite(ref cred, 0))
+            {
+                int err = Marshal.GetLastWin32Error();
+                throw new IOException("CredWrite failed with Win32 error " + err);
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(mem);
+        }
+    }
+
+    public static bool DeleteGeneric(string target)
+    {
+        if (CredDelete(target, CRED_TYPE_GENERIC, 0)) return true;
+        int err = Marshal.GetLastWin32Error();
+        if (err == 1168) return false; // ERROR_NOT_FOUND
+        throw new IOException("CredDelete failed with Win32 error " + err);
+    }
+
+    public static string Sha256Hex(byte[] data)
+    {
+        using (SHA256 sha = SHA256.Create())
+        {
+            byte[] h = sha.ComputeHash(data);
+            return BitConverter.ToString(h).Replace("-", "").ToLowerInvariant();
+        }
+    }
+
+    public static byte[] ProtectLocal(byte[] plain)
+    {
+        return ProtectedData.Protect(plain, MagicV1, DataProtectionScope.CurrentUser);
+    }
+
+    public static byte[] UnprotectLocal(byte[] cipher)
+    {
+        return ProtectedData.Unprotect(cipher, MagicV1, DataProtectionScope.CurrentUser);
+    }
+
+    private static bool ConstantTimeEquals(byte[] a, byte[] b)
+    {
+        if (a == null || b == null || a.Length != b.Length) return false;
+        int diff = 0;
+        for (int i = 0; i < a.Length; i++) diff |= (a[i] ^ b[i]);
+        return diff == 0;
+    }
+
+    public static byte[] EncryptPortable(byte[] plain, string password)
+    {
+        if (string.IsNullOrEmpty(password)) throw new ArgumentException("Password is required");
+        byte[] salt = new byte[16];
+        byte[] iv = new byte[16];
+        using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+        {
+            rng.GetBytes(salt);
+            rng.GetBytes(iv);
+        }
+        byte[] encKey;
+        byte[] macKey;
+        using (Rfc2898DeriveBytes kdf = new Rfc2898DeriveBytes(password, salt, 100000))
+        {
+            encKey = kdf.GetBytes(32);
+            macKey = kdf.GetBytes(32);
+        }
+        byte[] ct;
+        using (AesManaged aes = new AesManaged())
+        {
+            aes.KeySize = 256;
+            aes.Mode = CipherMode.CBC;
+            aes.Padding = PaddingMode.PKCS7;
+            aes.Key = encKey;
+            aes.IV = iv;
+            using (MemoryStream ms = new MemoryStream())
+            {
+                using (CryptoStream cs = new CryptoStream(ms, aes.CreateEncryptor(), CryptoStreamMode.Write))
+                {
+                    cs.Write(plain, 0, plain.Length);
+                    cs.FlushFinalBlock();
+                }
+                ct = ms.ToArray();
+            }
+        }
+        byte[] body = new byte[MagicV1.Length + salt.Length + iv.Length + ct.Length];
+        Buffer.BlockCopy(MagicV1, 0, body, 0, MagicV1.Length);
+        Buffer.BlockCopy(salt, 0, body, MagicV1.Length, salt.Length);
+        Buffer.BlockCopy(iv, 0, body, MagicV1.Length + salt.Length, iv.Length);
+        Buffer.BlockCopy(ct, 0, body, MagicV1.Length + salt.Length + iv.Length, ct.Length);
+
+        byte[] tag;
+        using (HMACSHA256 hmac = new HMACSHA256(macKey))
+        {
+            tag = hmac.ComputeHash(body);
+        }
+        byte[] outBytes = new byte[body.Length + tag.Length];
+        Buffer.BlockCopy(body, 0, outBytes, 0, body.Length);
+        Buffer.BlockCopy(tag, 0, outBytes, body.Length, tag.Length);
+        return outBytes;
+    }
+
+    public static byte[] DecryptPortable(byte[] blob, string password)
+    {
+        if (string.IsNullOrEmpty(password)) throw new ArgumentException("Password is required");
+        int minLen = MagicV1.Length + 16 + 16 + 16 + 32;
+        if (blob == null || blob.Length < minLen) throw new InvalidDataException("Invalid session file format");
+        for (int i = 0; i < MagicV1.Length; i++)
+        {
+            if (blob[i] != MagicV1[i]) throw new InvalidDataException("Unknown session file header");
+        }
+        int bodyLen = blob.Length - 32;
+        byte[] body = new byte[bodyLen];
+        byte[] fileTag = new byte[32];
+        Buffer.BlockCopy(blob, 0, body, 0, bodyLen);
+        Buffer.BlockCopy(blob, bodyLen, fileTag, 0, 32);
+
+        byte[] salt = new byte[16];
+        byte[] iv = new byte[16];
+        Buffer.BlockCopy(body, MagicV1.Length, salt, 0, 16);
+        Buffer.BlockCopy(body, MagicV1.Length + 16, iv, 0, 16);
+        int ctOff = MagicV1.Length + 32;
+        int ctLen = bodyLen - ctOff;
+
+        byte[] encKey;
+        byte[] macKey;
+        using (Rfc2898DeriveBytes kdf = new Rfc2898DeriveBytes(password, salt, 100000))
+        {
+            encKey = kdf.GetBytes(32);
+            macKey = kdf.GetBytes(32);
+        }
+        using (HMACSHA256 hmac = new HMACSHA256(macKey))
+        {
+            byte[] calcTag = hmac.ComputeHash(body);
+            if (!ConstantTimeEquals(calcTag, fileTag))
+            {
+                throw new CryptographicException("Wrong password or corrupted session file");
+            }
+        }
+        using (AesManaged aes = new AesManaged())
+        {
+            aes.KeySize = 256;
+            aes.Mode = CipherMode.CBC;
+            aes.Padding = PaddingMode.PKCS7;
+            aes.Key = encKey;
+            aes.IV = iv;
+            using (MemoryStream ms = new MemoryStream(body, ctOff, ctLen))
+            using (CryptoStream cs = new CryptoStream(ms, aes.CreateDecryptor(), CryptoStreamMode.Read))
+            using (MemoryStream outMs = new MemoryStream())
+            {
+                cs.CopyTo(outMs);
+                return outMs.ToArray();
+            }
+        }
+    }
+}
+'@
+    Add-Type -TypeDefinition $credCs -Language CSharp -ReferencedAssemblies @('System.Security')
+}
+
+$script:AgCredTarget = 'gemini:antigravity'
+$script:AgCredUser   = 'antigravity'
+
+function Get-AgLocalBackupPath {
+    return (Join-Path $env:LOCALAPPDATA 'KotekAntigravity\session.dpapi')
+}
+
+function Test-AgCredExists {
+    try { return [KotekAgyCredStore]::ExistsGeneric($script:AgCredTarget) } catch { return $false }
+}
+
+function Test-AgLocalSessionBackupExists {
+    $bp = Get-AgLocalBackupPath
+    return (Test-Path -LiteralPath $bp -PathType Leaf)
+}
+
+function Write-AgSessionStatus {
+    $hasCred = Test-AgCredExists
+    $hasBak  = Test-AgLocalSessionBackupExists
+    $credTag = if ($hasCred) { 'present' } else { 'missing' }
+    $bakTag  = if ($hasBak)  { 'present' } else { 'missing' }
+    $credMsg = if ($hasCred) { 'токен gemini:antigravity найден' } else { 'токен gemini:antigravity отсутствует' }
+    $bakMsg  = if ($hasBak)  { 'локальный бэкап есть' } else { 'локального бэкапа нет' }
+    Write-Host "[AG_CRED=$credTag] [AG_BACKUP=$bakTag] Сессия Antigravity: $credMsg ($bakMsg)."
+}
+
+function Backup-AgLocalSession([switch]$Quiet) {
+    $blob = [KotekAgyCredStore]::ReadGeneric($script:AgCredTarget)
+    if ($null -eq $blob -or $blob.Length -eq 0) {
+        if (-not $Quiet) { Write-Host '[!] Активная сессия gemini:antigravity не найдена — сохранять нечего.' }
+        return $false
+    }
+    $bp = Get-AgLocalBackupPath
+    $dir = [IO.Path]::GetDirectoryName($bp)
+    [void][IO.Directory]::CreateDirectory($dir)
+    if (Test-Path -LiteralPath $bp -PathType Leaf) {
+        try {
+            $oldPlain = [KotekAgyCredStore]::UnprotectLocal([IO.File]::ReadAllBytes($bp))
+            if ([KotekAgyCredStore]::Sha256Hex($oldPlain) -eq [KotekAgyCredStore]::Sha256Hex($blob)) {
+                if (-not $Quiet) { Write-Host '[OK] Локальный бэкап сессии уже актуален.' }
+                return $true
+            }
+        } catch {}
+    }
+    $enc = [KotekAgyCredStore]::ProtectLocal($blob)
+    $tmp = $bp + '.tmp_' + [Guid]::NewGuid().ToString('N').Substring(0, 6)
+    try {
+        [IO.File]::WriteAllBytes($tmp, $enc)
+        [IO.File]::Copy($tmp, $bp, $true)
+    } finally {
+        if (Test-Path -LiteralPath $tmp -PathType Leaf) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+    if (-not $Quiet) { Write-Host '[OK] Рабочая сессия gemini:antigravity сохранена в защищённый локальный бэкап (DPAPI).' }
+    return $true
+}
+
+function Clear-AgAuthCache {
+    $bases = @(
+        (Join-Path $env:APPDATA 'Antigravity'),
+        (Join-Path $env:APPDATA 'Antigravity IDE'),
+        (Join-Path $env:USERPROFILE 'scoop\persist\antigravity-ide\data\user-data')
+    )
+    $subDirs = @('Cache', 'Code Cache', 'Session Storage', 'CachedData')
+    $removed = 0
+    foreach ($b in $bases) {
+        if (-not (Test-Path -LiteralPath $b -PathType Container)) { continue }
+        foreach ($sd in $subDirs) {
+            $p = Join-Path $b $sd
+            if (Test-Path -LiteralPath $p -PathType Container) {
+                try {
+                    Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop
+                    $removed++
+                } catch {}
+            }
+        }
+    }
+    return $removed
+}
+
+function Reset-AgStuckAuth {
+    $deleted = $false
+    try { $deleted = [KotekAgyCredStore]::DeleteGeneric($script:AgCredTarget) } catch {}
+    $cleared = Clear-AgAuthCache
+    $credInfo = if ($deleted) { 'токен gemini:antigravity удалён' } else { 'токена gemini:antigravity не было' }
+    Write-Host "[*] Сброс залипшего входа выполнен: $credInfo, очищено папок кэша: $cleared."
+}
+
+function Restore-AgLocalSession {
+    $bp = Get-AgLocalBackupPath
+    if (-not (Test-Path -LiteralPath $bp -PathType Leaf)) {
+        throw 'Локальный бэкап сессии не найден.'
+    }
+    $plain = [KotekAgyCredStore]::UnprotectLocal([IO.File]::ReadAllBytes($bp))
+    if ($null -eq $plain -or $plain.Length -eq 0) {
+        throw 'Локальный бэкап сессии пустой или повреждён.'
+    }
+    [void](Clear-AgAuthCache)
+    [KotekAgyCredStore]::WriteGeneric($script:AgCredTarget, $script:AgCredUser, $plain)
+    Write-Host '[OK] Рабочая сессия gemini:antigravity восстановлена из локального бэкапа. Можно запускать Antigravity.'
+    return $true
+}
+
+function Export-AgSessionFile([string]$OutPath, [string]$Password) {
+    if ([string]::IsNullOrWhiteSpace($OutPath)) { throw 'Не указан путь для сохранения файла сессии (.agysess).' }
+    if ([string]::IsNullOrWhiteSpace($Password) -or $Password.Length -lt 4) { throw 'Задай пароль не короче 4 символов для шифрования файла сессии.' }
+    $blob = [KotekAgyCredStore]::ReadGeneric($script:AgCredTarget)
+    if ($null -eq $blob -or $blob.Length -eq 0) {
+        throw 'Активная сессия gemini:antigravity не найдена на этом ПК.'
+    }
+    $enc = [KotekAgyCredStore]::EncryptPortable($blob, $Password)
+    $parent = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($OutPath))
+    if ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
+        [void][IO.Directory]::CreateDirectory($parent)
+    }
+    [IO.File]::WriteAllBytes($OutPath, $enc)
+    Write-Host "[OK] Сессия зашифрована и сохранена в $OutPath. Перенеси файл на второй ПК и удали после импорта."
+    return $true
+}
+
+function Import-AgSessionFile([string]$InPath, [string]$Password) {
+    if ([string]::IsNullOrWhiteSpace($InPath) -or -not (Test-Path -LiteralPath $InPath -PathType Leaf)) {
+        throw "Файл сессии не найден: $InPath"
+    }
+    if ([string]::IsNullOrWhiteSpace($Password)) { throw 'Введи пароль от файла сессии.' }
+    try {
+        $plain = [KotekAgyCredStore]::DecryptPortable([IO.File]::ReadAllBytes($InPath), $Password)
+    } catch {
+        throw 'Неверный пароль или повреждённый файл сессии (.agysess).'
+    }
+    if ($null -eq $plain -or $plain.Length -eq 0) { throw 'Расшифрованная сессия пуста.' }
+    [void](Clear-AgAuthCache)
+    [KotekAgyCredStore]::WriteGeneric($script:AgCredTarget, $script:AgCredUser, $plain)
+    try { [void](Backup-AgLocalSession -Quiet) } catch {}
+    Write-Host '[OK] Сессия gemini:antigravity импортирована и сохранена в локальный бэкап. Запускай Antigravity.'
+    return $true
+}
 
 function Resolve-AgLanguageServerLog([string]$ExplicitPath = '') {
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
@@ -197,15 +581,32 @@ function Invoke-AgLoginCommand([string]$Exe, [switch]$Status) {
     } finally { $proc.Dispose() }
 }
 
-function Invoke-AgGoogleSignIn {
+function Invoke-AgGoogleSignIn([switch]$ResetStuck) {
     $exe = Get-AgGoogleCli
-    $result = Invoke-AgLoginCommand $exe -Status
+    if ($ResetStuck) {
+        Reset-AgStuckAuth
+        $result = 'signed_out'
+    } else {
+        $result = Invoke-AgLoginCommand $exe -Status
+        if ($result -ne 'success') {
+            $lastApp = Get-AgLastSignIn
+            if ((Test-AgCredExists) -or $lastApp -in @('region', 'eligibility', 'failed', 'no_plans')) {
+                Write-Host '[*] Обнаружен залипший кэш/токен предыдущей попытки — очищаю перед входом...'
+                Reset-AgStuckAuth
+            }
+            $result = 'signed_out'
+        }
+    }
     if ($result -eq 'signed_out') {
         Write-Host '[*] Выбери личный аккаунт в открывшемся браузере. Вернись сюда после входа.'
         $result = Invoke-AgLoginCommand $exe
         if ($result -eq 'success') { $result = Invoke-AgLoginCommand $exe -Status }
     }
     if ($result -eq 'signed_out') { $result = 'failed' }
+    if ($result -eq 'success') {
+        try { [void](Backup-AgLocalSession -Quiet) } catch {}
+    }
     Write-AgSignInResult $result 'cli'
+    Write-AgSessionStatus
     return ($result -eq 'success')
 }

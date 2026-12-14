@@ -2,6 +2,7 @@
 /kotek-transport/
 launch_patched.vbs
 *.agybak
+*.agysess
 *.tmp_*
 *.zip
 *.log

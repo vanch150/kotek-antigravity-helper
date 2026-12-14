@@ -25,6 +25,13 @@
 * Полный откат к оригинальным файлам — одной кнопкой **«Откатить (.agybak)»** на Шаге 3.
 * Актуальные `signatures.json` подтягиваются автоматически с GitHub при каждом запуске.
 
+## Новое в v0.4.1
+
+* **Автопроверка и сброс залипшего входа (`gemini:antigravity`):** модуль проверяет наличие токена в Windows Credential Manager (`[AG_CRED=present|missing]`, `[AG_BACKUP=present|missing]`), автоматически чистит залипший токен и кэш окна входа (`Cache`, `Code Cache`, `Session Storage`, `CachedData` — без удаления проектов и чатов) перед входом через CLI (`-Action relogin`).
+* **Защищённый бэкап и перенос рабочей сессии между ПК:**
+  * Локальный автобэкап сессии `gemini:antigravity` через Windows DPAPI (`CurrentUser`, `-Action backup-session` / `-Action restore-session`) — спасает от экрана `Select plan` после неудачной попытки сменить аккаунт.
+  * Перенос рабочей сессии с одного ПК на другой в зашифрованном паролем файле `.agysess` (`AES-256-CBC + HMAC-SHA256`, `-Action export-session` / `-Action import-session`).
+
 ## Новое в v0.4.0
 
 * Диагностика и вход Google (`antigravity_signin.ps1`): `-Action diagnose` разбирает журнал последнего входа (`[AG_LOGIN=region|verify|success|...]`), `-Action login` выполняет авторизацию через официальный подписанный Google CLI с проверкой SHA-512 и Authenticode.
@@ -46,4 +53,4 @@
 ## Инструменты автора (`dev/`)
 
 * `dev\SYNC_SIGNATURES.bat` — в 1 клик синхронизирует свежие Windows x64/JS-сигнатуры из [QNIX-Dev/eligibility-antigravity-patcher](https://github.com/QNIX-Dev/eligibility-antigravity-patcher) в `signatures.json` и предлагает запушить в GitHub.
-* `dev\BUILD_RELEASE.bat` — собирает чистый `kotek-antigravity-helper-v0.4.0.zip` (без `dev/`, `runtime/`, `kotek-transport/` и `.git/`) для публикации в GitHub Releases.
+* `dev\BUILD_RELEASE.bat` — собирает чистый `kotek-antigravity-helper-v0.4.1.zip` (без `dev/`, `runtime/`, `kotek-transport/` и `.git/`) для публикации в GitHub Releases.

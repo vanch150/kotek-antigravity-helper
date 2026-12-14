@@ -1,6 +1,6 @@
 ﻿#Requires -Version 5.1
 param(
-    [ValidateSet('menu', 'status', 'patch', 'restore', 'close', 'diagnose', 'login')]
+    [ValidateSet('menu', 'status', 'patch', 'restore', 'close', 'diagnose', 'login', 'relogin', 'backup-session', 'restore-session', 'export-session', 'import-session')]
     [string]$Action = 'menu',
     [ValidateSet('all', 'ide', 'cli', 'manager', 'extension')]
     [string]$Target = 'all',
@@ -8,7 +8,9 @@ param(
     [string]$SignaturesUrl = 'https://raw.githubusercontent.com/vanch150/kotek-antigravity-helper/main/signatures.json',
     [switch]$Offline,
     [switch]$ForceClose,
-    [string]$CustomPath = ''
+    [string]$CustomPath = '',
+    [string]$SessionFile = '',
+    [string]$SessionPassword = ''
 )
 
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
@@ -42,16 +44,22 @@ if (Test-Path -LiteralPath $signInScript -PathType Leaf) {
         $script:HasSignIn = $true
     }
 }
-if ($MyInvocation.InvocationName -ne '.' -and $Action -in @('diagnose','login')) {
-    try {
-        if (-not $script:HasSignIn) {
-            throw "Файл antigravity_signin.ps1 не найден или повреждён ($signInScript). Обнови модуль целиком из ZIP."
-        }
-        if ($Action -eq 'diagnose') { Write-AgSignInResult (Get-AgLastSignIn); return }
-        if ($Offline) { throw 'Для входа нужен интернет. Убери параметр -Offline.' }
-        if (-not (Invoke-AgGoogleSignIn)) { exit 1 }
-        return
-    } catch { Write-Err $_.Exception.Message; exit 1 }
+
+function Resolve-AgSessionPassword([string]$Explicit = '') {
+    if (-not [string]::IsNullOrWhiteSpace($Explicit)) { return $Explicit }
+    $fromEnv = [string]$env:KOTEK_AG_SESS_PASS
+    if (-not [string]::IsNullOrWhiteSpace($fromEnv)) {
+        $env:KOTEK_AG_SESS_PASS = ''
+        return $fromEnv
+    }
+    return ''
+}
+
+function Read-AgPasswordPrompt([string]$PromptText) {
+    $sec = Read-Host -Prompt $PromptText -AsSecureString
+    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+    try { return [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
 }
 
 # Fast native C# 5 PE executable-section scanner (single-pass section read, in-place patch & slice verify)
@@ -883,8 +891,71 @@ function Invoke-HelperAction([string]$Act, [string]$Tgt, [string]$Override) {
         return [bool](Stop-AntigravityProcesses)
     }
 
+    if ($Act -in @('diagnose', 'login', 'relogin', 'backup-session', 'restore-session', 'export-session', 'import-session')) {
+        if (-not $script:HasSignIn) {
+            Write-Err "Файл antigravity_signin.ps1 не найден или повреждён ($signInScript). Обнови модуль целиком из ZIP."
+            return $false
+        }
+        if ($Act -eq 'diagnose') {
+            Write-AgSignInResult (Get-AgLastSignIn)
+            if (Test-AgCredExists) { try { [void](Backup-AgLocalSession -Quiet) } catch {} }
+            Write-AgSessionStatus
+            return $true
+        }
+        if ($Act -eq 'backup-session') {
+            $okBak = Backup-AgLocalSession
+            Write-AgSessionStatus
+            return $okBak
+        }
+        if ($Act -eq 'export-session') {
+            try {
+                $pw = Resolve-AgSessionPassword $SessionPassword
+                [void](Export-AgSessionFile $SessionFile $pw)
+                return $true
+            } catch {
+                Write-Err $_.Exception.Message
+                return $false
+            }
+        }
+        if ($Act -in @('relogin', 'restore-session', 'import-session') -or ($Act -eq 'login' -and $ForceClose)) {
+            $running = @(Test-AntigravityProcessesRunning)
+            if ($running.Count -gt 0 -and $ForceClose) {
+                Write-Info 'Закрываю запущенные процессы Antigravity перед операцией с сессией...'
+                [void](Stop-AntigravityProcesses)
+                $running = @(Test-AntigravityProcessesRunning)
+            }
+            if ($running.Count -gt 0) {
+                Write-Err "Закрой все процессы Antigravity перед операцией (иначе старый токен в памяти перезапишет изменения): $($running -join ', ')"
+                return $false
+            }
+        }
+        try {
+            if ($Act -eq 'restore-session') {
+                [void](Restore-AgLocalSession)
+                Write-AgSessionStatus
+                return $true
+            }
+            if ($Act -eq 'import-session') {
+                $pw = Resolve-AgSessionPassword $SessionPassword
+                [void](Import-AgSessionFile $SessionFile $pw)
+                Write-AgSessionStatus
+                return $true
+            }
+            if ($Offline) { throw 'Для входа нужен интернет. Убери параметр -Offline.' }
+            if ($Act -eq 'relogin') {
+                return [bool](Invoke-AgGoogleSignIn -ResetStuck)
+            }
+            return [bool](Invoke-AgGoogleSignIn)
+        } catch {
+            Write-Err $_.Exception.Message
+            return $false
+        }
+    }
+
     if ($Act -in @('status','patch') -and $Tgt -in @('all','manager') -and -not $Override -and $script:HasSignIn) {
         Write-AgSignInResult (Get-AgLastSignIn)
+        if (Test-AgCredExists) { try { [void](Backup-AgLocalSession -Quiet) } catch {} }
+        Write-AgSessionStatus
     }
     $targets = @(Find-AntigravityTargets $Tgt $Override)
     if ($targets.Count -eq 0) {
@@ -1082,30 +1153,54 @@ if ($MyInvocation.InvocationName -ne '.') {
         while ($true) {
             Write-Host ""
             Write-Host "=== Kotek Antigravity Helper (v$script:HelperVersion) ===" -ForegroundColor Cyan
-            Write-Host "1. Проверить статус установленных клиентов Antigravity"
+            Write-Host "1. Проверить статус патча и сессии Antigravity"
             Write-Host "2. Применить патч (с бэкапом *.agybak)"
-            Write-Host "3. Откатить всё из *.agybak"
-            Write-Host "4. Проверить последний вход в Antigravity App"
-            Write-Host "5. Войти через Google CLI (при первой загрузке 287 МБ)"
-            Write-Host "6. Проверить страну аккаунта в браузере"
-            Write-Host "7. Открыть Antigravity Web"
+            Write-Host "3. Откатить патч из *.agybak"
+            Write-Host "4. Проверить последний вход и токен сессии"
+            Write-Host "5. Войти через Google CLI (со сбросом залипшего кэша)"
+            Write-Host "6. Локальный бэкап сессии (сохранить / восстановить)"
+            Write-Host "7. Перенести сессию между ПК (экспорт / импорт .agysess)"
+            Write-Host "8. Проверить страну аккаунта в браузере"
+            Write-Host "9. Открыть Antigravity Web"
             Write-Host "0. Выход"
             $choice = Read-Host "Выбери действие"
             switch ($choice.Trim()) {
                 '1' { [void](Invoke-HelperAction 'status'  $Target $CustomPath) }
                 '2' { Sync-RemoteSignatures $SignaturesUrl $SignaturesPath; [void](Invoke-HelperAction 'patch' $Target $CustomPath) }
                 '3' { [void](Invoke-HelperAction 'restore' $Target $CustomPath) }
-                '4' {
-                    if (-not $script:HasSignIn) { Write-Err 'Файл antigravity_signin.ps1 не найден.' }
-                    else { Write-AgSignInResult (Get-AgLastSignIn) }
-                }
+                '4' { [void](Invoke-HelperAction 'diagnose' $Target $CustomPath) }
                 '5' {
-                    if (-not $script:HasSignIn) { Write-Err 'Файл antigravity_signin.ps1 не найден.' }
-                    elseif ($Offline) { Write-Warn 'Для входа нужен интернет.' }
-                    else { try { [void](Invoke-AgGoogleSignIn) } catch { Write-Err $_.Exception.Message } }
+                    $ansReset = Read-Host "Сбросить залипший токен и кэш входа перед входом? (Y/n)"
+                    if ([string]::IsNullOrWhiteSpace($ansReset) -or $ansReset.Trim().ToLowerInvariant() -ne 'n') {
+                        [void](Invoke-HelperAction 'relogin' $Target $CustomPath)
+                    } else {
+                        [void](Invoke-HelperAction 'login' $Target $CustomPath)
+                    }
                 }
-                '6' { Start-Process 'https://policies.google.com/terms' }
-                '7' { Start-Process 'https://antigravity.google.com/' }
+                '6' {
+                    $sub = Read-Host "  [1] Сохранить текущую сессию  [2] Восстановить из локального бэкапа"
+                    if ($sub.Trim() -eq '1') { [void](Invoke-HelperAction 'backup-session' $Target $CustomPath) }
+                    elseif ($sub.Trim() -eq '2') { [void](Invoke-HelperAction 'restore-session' $Target $CustomPath) }
+                }
+                '7' {
+                    $sub = Read-Host "  [1] Экспорт в файл .agysess (с этого ПК)  [2] Импорт из .agysess (на этот ПК)"
+                    if ($sub.Trim() -eq '1') {
+                        $defOut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'antigravity_session.agysess'
+                        $pIn = Read-Host "  Путь файла (Enter = $defOut)"
+                        $SessionFile = if ([string]::IsNullOrWhiteSpace($pIn)) { $defOut } else { $pIn.Trim().Trim('"') }
+                        $SessionPassword = Read-AgPasswordPrompt "  Придумай пароль (мин. 4 символа)"
+                        [void](Invoke-HelperAction 'export-session' $Target $CustomPath)
+                        $SessionPassword = ''
+                    } elseif ($sub.Trim() -eq '2') {
+                        $pIn = Read-Host "  Путь к файлу .agysess"
+                        $SessionFile = $pIn.Trim().Trim('"')
+                        $SessionPassword = Read-AgPasswordPrompt "  Пароль от файла .agysess"
+                        [void](Invoke-HelperAction 'import-session' $Target $CustomPath)
+                        $SessionPassword = ''
+                    }
+                }
+                '8' { Start-Process 'https://policies.google.com/terms' }
+                '9' { Start-Process 'https://antigravity.google.com/' }
                 '0' { break }
                 default { Write-Warn "Неизвестный пункт: $choice" }
             }
