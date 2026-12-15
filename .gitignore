@@ -1,4 +1,5 @@
 /runtime/
+/dev/local/
 /kotek-transport/
 launch_patched.vbs
 *.agybak
@@ -6,4 +7,3 @@ launch_patched.vbs
 *.tmp_*
 *.zip
 *.log
-

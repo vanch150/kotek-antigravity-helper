@@ -250,13 +250,28 @@ public static class KotekAgyCredStore
 
 $script:AgCredTarget = 'gemini:antigravity'
 $script:AgCredUser   = 'antigravity'
+$script:AgCredSpecs  = @(
+    [PSCustomObject]@{ Target = 'gemini:antigravity-unified'; User = 'antigravity-unified' },
+    [PSCustomObject]@{ Target = 'gemini:antigravity';         User = 'antigravity' }
+)
+$script:AgCredEnvelopePrefix = 'KAGYCRED2:'
 
 function Get-AgLocalBackupPath {
     return (Join-Path $env:LOCALAPPDATA 'KotekAntigravity\session.dpapi')
 }
 
+function Get-AgPresentCredSpecs {
+    $found = New-Object System.Collections.Generic.List[object]
+    foreach ($sp in $script:AgCredSpecs) {
+        try {
+            if ([KotekAgyCredStore]::ExistsGeneric($sp.Target)) { $found.Add($sp) }
+        } catch {}
+    }
+    return $found.ToArray()
+}
+
 function Test-AgCredExists {
-    try { return [KotekAgyCredStore]::ExistsGeneric($script:AgCredTarget) } catch { return $false }
+    return (@(Get-AgPresentCredSpecs).Count -gt 0)
 }
 
 function Test-AgLocalSessionBackupExists {
@@ -264,20 +279,73 @@ function Test-AgLocalSessionBackupExists {
     return (Test-Path -LiteralPath $bp -PathType Leaf)
 }
 
+function ConvertTo-AgCredEnvelopeBytes {
+    $entries = New-Object System.Collections.Generic.List[object]
+    foreach ($sp in $script:AgCredSpecs) {
+        $blob = $null
+        try { $blob = [KotekAgyCredStore]::ReadGeneric($sp.Target) } catch {}
+        if ($null -ne $blob -and $blob.Length -gt 0) {
+            $entries.Add([ordered]@{
+                target = $sp.Target
+                user   = $sp.User
+                blob   = [Convert]::ToBase64String($blob)
+            })
+        }
+    }
+    if ($entries.Count -eq 0) { return $null }
+    $json = ([ordered]@{ version = 2; items = $entries.ToArray() } | ConvertTo-Json -Depth 4 -Compress)
+    return [Text.Encoding]::UTF8.GetBytes($script:AgCredEnvelopePrefix + $json)
+}
+
+function Restore-AgCredFromPlainBytes([byte[]]$Plain) {
+    if ($null -eq $Plain -or $Plain.Length -eq 0) { throw 'Сессия пуста.' }
+    $prefBytes = [Text.Encoding]::UTF8.GetBytes($script:AgCredEnvelopePrefix)
+    $isEnv = ($Plain.Length -gt $prefBytes.Length)
+    if ($isEnv) {
+        for ($i = 0; $i -lt $prefBytes.Length; $i++) {
+            if ($Plain[$i] -ne $prefBytes[$i]) { $isEnv = $false; break }
+        }
+    }
+    $restoredTargets = New-Object System.Collections.Generic.List[string]
+    if ($isEnv) {
+        $jsonText = [Text.Encoding]::UTF8.GetString($Plain, $prefBytes.Length, $Plain.Length - $prefBytes.Length)
+        $obj = $jsonText | ConvertFrom-Json
+        foreach ($it in @($obj.items)) {
+            $tgt = [string]$it.target
+            $usr = [string]$it.user
+            $b64 = [string]$it.blob
+            if ([string]::IsNullOrWhiteSpace($tgt) -or [string]::IsNullOrWhiteSpace($b64)) { continue }
+            $raw = [Convert]::FromBase64String($b64)
+            if ($raw.Length -gt 0) {
+                [KotekAgyCredStore]::WriteGeneric($tgt, $usr, $raw)
+                $restoredTargets.Add($tgt)
+            }
+        }
+    }
+    if ($restoredTargets.Count -eq 0) {
+        # Legacy v0.4.1/v0.4.2 raw credential blob
+        [KotekAgyCredStore]::WriteGeneric($script:AgCredTarget, $script:AgCredUser, $Plain)
+        $restoredTargets.Add($script:AgCredTarget)
+    }
+    return $restoredTargets.ToArray()
+}
+
 function Write-AgSessionStatus {
-    $hasCred = Test-AgCredExists
+    $present = @(Get-AgPresentCredSpecs)
+    $hasCred = ($present.Count -gt 0)
     $hasBak  = Test-AgLocalSessionBackupExists
     $credTag = if ($hasCred) { 'present' } else { 'missing' }
     $bakTag  = if ($hasBak)  { 'present' } else { 'missing' }
-    $credMsg = if ($hasCred) { 'токен gemini:antigravity найден' } else { 'токен gemini:antigravity отсутствует' }
+    $credNames = ($present | ForEach-Object { $_.Target }) -join ', '
+    $credMsg = if ($hasCred) { "токен $credNames найден" } else { 'токен gemini:antigravity(-unified) отсутствует' }
     $bakMsg  = if ($hasBak)  { 'локальный бэкап есть' } else { 'локального бэкапа нет' }
     Write-Host "[AG_CRED=$credTag] [AG_BACKUP=$bakTag] Сессия Antigravity: $credMsg ($bakMsg)."
 }
 
 function Backup-AgLocalSession([switch]$Quiet) {
-    $blob = [KotekAgyCredStore]::ReadGeneric($script:AgCredTarget)
-    if ($null -eq $blob -or $blob.Length -eq 0) {
-        if (-not $Quiet) { Write-Host '[!] Активная сессия gemini:antigravity не найдена — сохранять нечего.' }
+    $payload = ConvertTo-AgCredEnvelopeBytes
+    if ($null -eq $payload -or $payload.Length -eq 0) {
+        if (-not $Quiet) { Write-Host '[!] Активная сессия gemini:antigravity(-unified) не найдена — сохранять нечего.' }
         return $false
     }
     $bp = Get-AgLocalBackupPath
@@ -286,13 +354,13 @@ function Backup-AgLocalSession([switch]$Quiet) {
     if (Test-Path -LiteralPath $bp -PathType Leaf) {
         try {
             $oldPlain = [KotekAgyCredStore]::UnprotectLocal([IO.File]::ReadAllBytes($bp))
-            if ([KotekAgyCredStore]::Sha256Hex($oldPlain) -eq [KotekAgyCredStore]::Sha256Hex($blob)) {
+            if ([KotekAgyCredStore]::Sha256Hex($oldPlain) -eq [KotekAgyCredStore]::Sha256Hex($payload)) {
                 if (-not $Quiet) { Write-Host '[OK] Локальный бэкап сессии уже актуален.' }
                 return $true
             }
         } catch {}
     }
-    $enc = [KotekAgyCredStore]::ProtectLocal($blob)
+    $enc = [KotekAgyCredStore]::ProtectLocal($payload)
     $tmp = $bp + '.tmp_' + [Guid]::NewGuid().ToString('N').Substring(0, 6)
     try {
         [IO.File]::WriteAllBytes($tmp, $enc)
@@ -300,7 +368,8 @@ function Backup-AgLocalSession([switch]$Quiet) {
     } finally {
         if (Test-Path -LiteralPath $tmp -PathType Leaf) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     }
-    if (-not $Quiet) { Write-Host '[OK] Рабочая сессия gemini:antigravity сохранена в защищённый локальный бэкап (DPAPI).' }
+    $names = ((Get-AgPresentCredSpecs) | ForEach-Object { $_.Target }) -join ', '
+    if (-not $Quiet) { Write-Host "[OK] Рабочая сессия ($names) сохранена в защищённый локальный бэкап (DPAPI)." }
     return $true
 }
 
@@ -328,10 +397,14 @@ function Clear-AgAuthCache {
 }
 
 function Reset-AgStuckAuth {
-    $deleted = $false
-    try { $deleted = [KotekAgyCredStore]::DeleteGeneric($script:AgCredTarget) } catch {}
+    $deletedNames = New-Object System.Collections.Generic.List[string]
+    foreach ($sp in $script:AgCredSpecs) {
+        try {
+            if ([KotekAgyCredStore]::DeleteGeneric($sp.Target)) { $deletedNames.Add($sp.Target) }
+        } catch {}
+    }
     $cleared = Clear-AgAuthCache
-    $credInfo = if ($deleted) { 'токен gemini:antigravity удалён' } else { 'токена gemini:antigravity не было' }
+    $credInfo = if ($deletedNames.Count -gt 0) { "удалены токены: $($deletedNames -join ', ')" } else { 'токенов gemini:antigravity(-unified) не было' }
     Write-Host "[*] Сброс залипшего входа выполнен: $credInfo, очищено папок кэша: $cleared."
 }
 
@@ -345,19 +418,19 @@ function Restore-AgLocalSession {
         throw 'Локальный бэкап сессии пустой или повреждён.'
     }
     [void](Clear-AgAuthCache)
-    [KotekAgyCredStore]::WriteGeneric($script:AgCredTarget, $script:AgCredUser, $plain)
-    Write-Host '[OK] Рабочая сессия gemini:antigravity восстановлена из локального бэкапа. Можно запускать Antigravity.'
+    $restored = @(Restore-AgCredFromPlainBytes $plain)
+    Write-Host "[OK] Рабочая сессия ($($restored -join ', ')) восстановлена из локального бэкапа. Можно запускать Antigravity."
     return $true
 }
 
 function Export-AgSessionFile([string]$OutPath, [string]$Password) {
     if ([string]::IsNullOrWhiteSpace($OutPath)) { throw 'Не указан путь для сохранения файла сессии (.agysess).' }
     if ([string]::IsNullOrWhiteSpace($Password) -or $Password.Length -lt 4) { throw 'Задай пароль не короче 4 символов для шифрования файла сессии.' }
-    $blob = [KotekAgyCredStore]::ReadGeneric($script:AgCredTarget)
-    if ($null -eq $blob -or $blob.Length -eq 0) {
-        throw 'Активная сессия gemini:antigravity не найдена на этом ПК.'
+    $payload = ConvertTo-AgCredEnvelopeBytes
+    if ($null -eq $payload -or $payload.Length -eq 0) {
+        throw 'Активная сессия gemini:antigravity(-unified) не найдена на этом ПК.'
     }
-    $enc = [KotekAgyCredStore]::EncryptPortable($blob, $Password)
+    $enc = [KotekAgyCredStore]::EncryptPortable($payload, $Password)
     $parent = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($OutPath))
     if ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
         [void][IO.Directory]::CreateDirectory($parent)
@@ -379,9 +452,9 @@ function Import-AgSessionFile([string]$InPath, [string]$Password) {
     }
     if ($null -eq $plain -or $plain.Length -eq 0) { throw 'Расшифрованная сессия пуста.' }
     [void](Clear-AgAuthCache)
-    [KotekAgyCredStore]::WriteGeneric($script:AgCredTarget, $script:AgCredUser, $plain)
+    $restored = @(Restore-AgCredFromPlainBytes $plain)
     try { [void](Backup-AgLocalSession -Quiet) } catch {}
-    Write-Host '[OK] Сессия gemini:antigravity импортирована и сохранена в локальный бэкап. Запускай Antigravity.'
+    Write-Host "[OK] Сессия ($($restored -join ', ')) импортирована и сохранена в локальный бэкап. Запускай Antigravity."
     return $true
 }
 
