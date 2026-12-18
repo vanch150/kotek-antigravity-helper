@@ -12,7 +12,7 @@
 
 ## Установка в 3 шага (через мастер Zapret2 Kotek)
 
-1. Скачай свежий **`kotek-antigravity-helper-v0.5.0.zip`** со страницы [Releases](https://github.com/vanch150/kotek-antigravity-helper/releases/latest).
+1. Скачай свежий **`kotek-antigravity-helper-v0.5.1.zip`** со страницы [Releases](https://github.com/vanch150/kotek-antigravity-helper/releases/latest).
 2. В **Zapret2 Kotek** открой **«Главная → Telegram и Нейросети (ИИ) → Google Antigravity → Обзор → Настройки модуля»**.
 3. На Шаге 2 нажми **«2. Указать ZIP...»** — Котек сам распакует модуль в `modules\antigravity\` и переведёт тебя на Шаг 3 для применения патча.
 
@@ -25,6 +25,12 @@
 * Перед записью создаёт резервную копию **`*.agybak`** с проверкой SHA-256 и пишет файл атомарно через временный файл рядом.
 * Полный откат к оригинальным файлам — одной кнопкой **«Откатить (.agybak)»** на Шаге 3 (работает даже без `.agybak` через байт-в-байт обратную замену `inexigible` → `ineligible`).
 * Актуальные `signatures.json` подтягиваются автоматически с GitHub при запуске `-Action patch`.
+
+## Новое в v0.5.1
+
+* **Защита локальной резервной копии сессии (`antigravity_helper.ps1`):** при командах `diagnose`, `status` и `patch` резервная копия `session.dpapi` обновляется только после успешного входа или если её ещё нет. Неудачный вход не перезапишет рабочую копию.
+* **Проверка записей при импорте сессии (`antigravity_signin.ps1`):** восстановление и импорт `.agysess` принимают только допустимые записи диспетчера учётных данных Windows (`gemini:antigravity-unified` и `gemini:antigravity`). Пустой или повреждённый контейнер отклоняется с ошибкой вместо записи сырых данных.
+* **Однократная замена в JS-патче (`antigravity_helper.ps1`):** в `Invoke-JsRegexPatch` исправлен вызов замены: вместо `[regex]::Replace(..., 1)` используется `([regex]::new($Rule.find)).Replace($txt, $Rule.replace, 1)`, чтобы заменять только первое совпадение.
 
 ## Новое в v0.5.0
 
@@ -50,4 +56,4 @@
 ## Инструменты автора (`dev/`)
 
 * `dev\SYNC_SIGNATURES.bat` — синхронизирует `proto_field`, символы `GoGate` и `IDE_RE` в `signatures.json`.
-* `dev\BUILD_RELEASE.bat` — собирает чистый `kotek-antigravity-helper-v0.5.0.zip` (без `dev/`, `runtime/`, `kotek-transport/` и `.git/`) для публикации в GitHub Releases.
+* `dev\BUILD_RELEASE.bat` — собирает чистый `kotek-antigravity-helper-v0.5.1.zip` (без `dev/`, `runtime/`, `kotek-transport/` и `.git/`) для публикации в GitHub Releases.

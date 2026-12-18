@@ -308,6 +308,7 @@ function Restore-AgCredFromPlainBytes([byte[]]$Plain) {
     }
     $restoredTargets = New-Object System.Collections.Generic.List[string]
     if ($isEnv) {
+        $allowedTargets = @($script:AgCredSpecs | ForEach-Object { [string]$_.Target })
         $jsonText = [Text.Encoding]::UTF8.GetString($Plain, $prefBytes.Length, $Plain.Length - $prefBytes.Length)
         $obj = $jsonText | ConvertFrom-Json
         foreach ($it in @($obj.items)) {
@@ -315,14 +316,19 @@ function Restore-AgCredFromPlainBytes([byte[]]$Plain) {
             $usr = [string]$it.user
             $b64 = [string]$it.blob
             if ([string]::IsNullOrWhiteSpace($tgt) -or [string]::IsNullOrWhiteSpace($b64)) { continue }
+            if ($allowedTargets -notcontains $tgt) {
+                throw "Файл сессии содержит недопустимую запись учётных данных: $tgt"
+            }
             $raw = [Convert]::FromBase64String($b64)
             if ($raw.Length -gt 0) {
                 [KotekAgyCredStore]::WriteGeneric($tgt, $usr, $raw)
                 $restoredTargets.Add($tgt)
             }
         }
-    }
-    if ($restoredTargets.Count -eq 0) {
+        if ($restoredTargets.Count -eq 0) {
+            throw 'Файл сессии не содержит допустимых записей Antigravity.'
+        }
+    } else {
         # Legacy v0.4.1/v0.4.2 raw credential blob
         [KotekAgyCredStore]::WriteGeneric($script:AgCredTarget, $script:AgCredUser, $Plain)
         $restoredTargets.Add($script:AgCredTarget)

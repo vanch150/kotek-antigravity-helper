@@ -1822,7 +1822,7 @@ function Invoke-JsRegexPatch([string]$FilePath, [string]$BackupPath, $Rule, [boo
         if ($CreateBackup) {
             Copy-Item -LiteralPath $FilePath -Destination $BackupPath -Force -ErrorAction Stop
         }
-        $newTxt = [regex]::Replace($txt, $Rule.find, $Rule.replace, 1)
+        $newTxt = ([regex]::new($Rule.find)).Replace($txt, $Rule.replace, 1)
         try {
             [System.IO.File]::WriteAllText($FilePath, $newTxt, (New-Object System.Text.UTF8Encoding($false)))
             Clear-IdeJsCache
@@ -2055,8 +2055,11 @@ function Invoke-HelperAction([string]$Act, [string]$Tgt, [string]$Override) {
             return $false
         }
         if ($Act -eq 'diagnose') {
-            Write-AgSignInResult (Get-AgLastSignIn)
-            if (Test-AgCredExists) { try { [void](Backup-AgLocalSession -Quiet) } catch {} }
+            $lastSignIn = Get-AgLastSignIn
+            Write-AgSignInResult $lastSignIn
+            if ((Test-AgCredExists) -and ($lastSignIn -eq 'success' -or -not (Test-AgLocalSessionBackupExists))) {
+                try { [void](Backup-AgLocalSession -Quiet) } catch {}
+            }
             Write-AgSessionStatus
             return $true
         }
@@ -2114,8 +2117,11 @@ function Invoke-HelperAction([string]$Act, [string]$Tgt, [string]$Override) {
     }
 
     if ($Act -in @('status','patch') -and $Tgt -in @('all','manager') -and -not $Override -and $script:HasSignIn) {
-        Write-AgSignInResult (Get-AgLastSignIn)
-        if (Test-AgCredExists) { try { [void](Backup-AgLocalSession -Quiet) } catch {} }
+        $lastSignIn = Get-AgLastSignIn
+        Write-AgSignInResult $lastSignIn
+        if ((Test-AgCredExists) -and ($lastSignIn -eq 'success' -or -not (Test-AgLocalSessionBackupExists))) {
+            try { [void](Backup-AgLocalSession -Quiet) } catch {}
+        }
         Write-AgSessionStatus
     }
     $targets = @(Find-AntigravityTargets $Tgt $Override)
